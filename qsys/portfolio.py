@@ -8,7 +8,11 @@
     - 卖出时 t+1 开盘跌幅 ≤ -阈值×0.98 → 跌停卖不出，继续持有直到可卖
     - 当日无行情(NaN)=停牌：买不进(顺延)、卖不出(持有)
     - 等权建仓，持有期内不再平衡；成本=(cost_bps+slippage_bps)/1e4 买卖双边各收
-    - 基准 = 全市场等权日收益(panel.returns 行均值)的净值，标注"等权基准(全市场)"
+    - 基准：benchmark 参数指定真实指数（qsys.index_data，数据缺失自动回退等权），
+      默认 "equal" = 全市场等权日收益(panel.returns 行均值)的净值
+    - v4（契约第29节）：universe_filter 股票池过滤（排名前剔除）、
+      max_participation 成交量参与率约束（买入限额留现金、卖出受限挂队列次日续卖，
+      队列中持仓估值继续用最新有效收盘）；约束按 capital（初始资金，元）折算成交额上限
 
 本模块只在函数调用时才触碰 Panel，import 本身不加载任何数据。
 """
@@ -21,6 +25,8 @@ import numpy as np
 import pandas as pd
 
 from qsys import data
+from qsys import index_data as qidx
+from qsys import universe as quniv
 from qsys.factor import compute_factor, load_all_factors
 
 # 组合回测结果落盘目录
@@ -129,8 +135,9 @@ def _max_dd(nav):
 
 def run_portfolio_backtest(factor_name, start=None, end=None, top_n=50,
                            rebalance="W", cost_bps=15.0, slippage_bps=10.0,
-                           save=True):
-    """组合回测。返回 JSON 安全 dict，字段严格遵守 ARCHITECTURE.md 第15节。
+                           save=True, universe_filter=True, benchmark="equal",
+                           max_participation=0.1, capital=100_000_000.0):
+    """组合回测。返回 JSON 安全 dict，字段严格遵守 ARCHITECTURE.md 第15/29节。
 
     参数：
         factor_name:  已注册因子名（因子值越大越优先买入，与分层回测 Qn 一致）
@@ -140,6 +147,15 @@ def run_portfolio_backtest(factor_name, start=None, end=None, top_n=50,
         cost_bps:     单边成本（基点）
         slippage_bps: 单边滑点（基点）
         save:         True 时写 data/portfolio_results/{id}.json
+        universe_filter: True（默认，v4 有意的行为改进）用 qsys.universe.tradeable_mask
+                      在排名前剔除不可交易股（ST/退/次新/停牌零成交）
+        benchmark:    "equal"=全市场等权；或指数代码（如 "000300.SH"），指数数据缺失
+                      自动回退等权；结果 benchmark_label 标注实际使用的基准
+        max_participation: 成交量参与率约束——单票买入金额上限=执行日成交额×参与率，
+                      不足留现金；卖出同理受限，卖不完挂队列次日继续卖。
+                      None 或 <=0 视为不限制
+        capital:      初始资金（元，默认1亿）。仅用于把参与率约束折算到组合规模
+                      （输出净值仍归一为 1.0 起点），不影响其余任何口径
     """
     top_n = int(top_n)
     if top_n < 1:
@@ -148,12 +164,24 @@ def run_portfolio_backtest(factor_name, start=None, end=None, top_n=50,
     slippage_bps = float(slippage_bps)
     fee = (cost_bps + slippage_bps) / 1e4      # 单边费率，买卖双边各收一次
     rebalance = str(rebalance or "W").upper()
+    universe_filter = bool(universe_filter)
+    benchmark = str(benchmark or "equal")
+    part = float(max_participation) if max_participation is not None else 0.0
+    if part <= 0:
+        part = float("inf")                    # 不限制
+    capital = float(capital)
+    if capital <= 0:
+        raise ValueError("capital 必须为正数（元）")
 
     load_all_factors()
     panel = data.get_panel("stock")
     F = compute_factor(factor_name, panel)
     # 对齐到 panel 的全日期/全代码，防止因子自行裁剪过
     F = F.reindex(index=panel.dates, columns=panel.close.columns)
+
+    # 股票池过滤（契约第29节）：不可交易处因子置 NaN，排名前剔除
+    if universe_filter:
+        F = F.where(quniv.tradeable_mask(panel))
 
     # 日期过滤（v1教训：必须先 str() 再 to_datetime，整数会被当纳秒时间戳）
     start_ts = pd.to_datetime(str(start)) if start else None
@@ -181,21 +209,53 @@ def run_portfolio_backtest(factor_name, start=None, end=None, top_n=50,
     OP = panel.open_adj.loc[dates].to_numpy(dtype=np.float32)     # 后复权开盘（成交）
     CLraw = panel.close.loc[dates].to_numpy(dtype=np.float32)     # 原始收盘（展示）
     OPraw = panel.open.loc[dates].to_numpy(dtype=np.float32)      # 原始开盘（展示）
+    AMT = panel.amount.loc[dates].to_numpy(dtype=np.float64)      # 成交额（元，参与率约束）
     FV = F.loc[dates].to_numpy(dtype=np.float32)
     thr = np.array([_limit_threshold(c) for c in codes], dtype=np.float64)
     n_days = len(dates)
 
     exec_of = {p + 1: p for p in sig_pos}   # 执行日下标 -> 信号日下标
 
-    cash = 1.0                              # 初始净值 1.0，全现金
+    def _vol_limit(i, j):
+        """执行日 i 该股的成交金额上限（元）：成交额×参与率；成交额无效为 0。"""
+        a = float(AMT[i, j])
+        if not math.isfinite(a) or a <= 0:
+            return 0.0
+        return a * part
+
+    cash = capital                          # 以元为单位模拟，输出时净值除以 capital 归一
     holdings = {}                           # 列下标 -> 持仓 dict
-    nav = np.ones(n_days, dtype=np.float64)
+    pending = set()                         # 卖出挂起队列（成交量约束卖不完的持仓下标）
+    nav = np.full(n_days, capital, dtype=np.float64)
     hold_counts = np.zeros(n_days, dtype=np.int64)
+    cash_frac = np.full(n_days, np.nan, dtype=np.float64)   # 每日现金占比（cash_drag）
     turnover_list = []                      # 每次调仓的换手率 (卖出额+买入额)/(2×调仓前市值)
+    fill_ratios = []                        # 每个调仓执行日的成交达成率
     n_rebalances = 0
 
     for i in range(n_days):
         t = exec_of.get(i)
+        if t is None and pending:
+            # ---- 非调仓日：续卖挂起队列（停牌/跌停跳过，成交量上限内成交） ----
+            for j in list(pending):
+                pos = holdings[j]
+                o = float(OP[i, j])
+                if not _ok(o):
+                    continue                              # 停牌，改日再卖
+                ref = pos["last_adj"]
+                if ref > 0 and (o / ref - 1.0) <= -thr[j] * LIMIT_SAFETY:
+                    continue                              # 跌停卖不出
+                v = pos["units"] * o
+                sv = min(v, _vol_limit(i, j))
+                if sv <= 0:
+                    continue
+                if sv >= v * (1.0 - 1e-9):                # 卖完，出队
+                    cash += v * (1.0 - fee)
+                    del holdings[j]
+                    pending.discard(j)
+                else:                                     # 部分成交，留在队列
+                    cash += sv * (1.0 - fee)
+                    pos["units"] -= sv / o
         if t is not None:
             # ---- 信号日 t 收盘因子排名（降序，NaN 天然排最后） ----
             row = FV[t].astype(np.float64)
@@ -210,10 +270,14 @@ def run_portfolio_backtest(factor_name, start=None, end=None, top_n=50,
                 px = float(OP[i, j])
                 eq_pre += pos["units"] * (px if _ok(px) else pos["last_adj"])
 
-            # ---- 卖出：目标外持仓；停牌(NaN)/跌停 卖不出 → 继续持有 ----
+            # ---- 卖出：目标外持仓；停牌(NaN)/跌停 卖不出 → 继续持有；
+            #      成交量受限卖不完 → 挂队列次日续卖 ----
+            pending &= set(holdings.keys())               # 队列卫生
             sell_value = 0.0
+            sell_intended = 0.0                           # 当日可交易的目标卖出额
             for j in list(holdings.keys()):
                 if j in target:
+                    pending.discard(j)                    # 重回目标池，撤销挂单继续持有
                     continue
                 o = float(OP[i, j])
                 if not _ok(o):
@@ -222,12 +286,23 @@ def run_portfolio_backtest(factor_name, start=None, end=None, top_n=50,
                 if ref > 0 and (o / ref - 1.0) <= -thr[j] * LIMIT_SAFETY:
                     continue                              # 跌停卖不出
                 v = holdings[j]["units"] * o
-                cash += v * (1.0 - fee)                   # 卖出侧收成本+滑点
-                sell_value += v
-                del holdings[j]
+                sell_intended += v
+                sv = min(v, _vol_limit(i, j))
+                if sv >= v * (1.0 - 1e-9):                # 全部卖出
+                    cash += v * (1.0 - fee)               # 卖出侧收成本+滑点
+                    sell_value += v
+                    del holdings[j]
+                    pending.discard(j)
+                else:                                     # 卖不完（含上限为0）→ 挂队列
+                    if sv > 0:
+                        cash += sv * (1.0 - fee)
+                        sell_value += sv
+                        holdings[j]["units"] -= sv / o
+                    pending.add(j)
 
-            # ---- 买入：按排名顺延候选补足空位；涨停/停牌买不进 ----
-            n_slots = top_n - len(holdings)
+            # ---- 买入：按排名顺延候选补足空位；涨停/停牌买不进；
+            #      挂起卖出的持仓不占目标席位、也不可回补 ----
+            n_slots = top_n - (len(holdings) - len(pending))
             buys = []
             if n_slots > 0 and cash > 1e-12:
                 held = set(holdings.keys())
@@ -245,24 +320,32 @@ def run_portfolio_backtest(factor_name, start=None, end=None, top_n=50,
                         continue                          # 开盘触及涨停买不进 → 顺延
                     buys.append(j)
             buy_value = 0.0
+            buy_intended = 0.0
             if buys:
                 alloc = cash / len(buys)                  # 等权建仓（仅对新买入均分现金）
                 for j in buys:
                     o = float(OP[i, j])
+                    buy_intended += alloc
+                    ba = min(alloc, _vol_limit(i, j))     # 单票买入金额上限，不足留现金
+                    if ba <= 0:
+                        continue
                     holdings[j] = {
-                        "units": alloc * (1.0 - fee) / o,  # 买入侧收成本+滑点
+                        "units": ba * (1.0 - fee) / o,     # 买入侧收成本+滑点
                         "entry_pos": i,
                         "entry_open_raw": float(OPraw[i, j]) if _ok(float(OPraw[i, j])) else None,
                         "entry_open_adj": o,
                         "last_adj": o,
                         "last_raw": float(OPraw[i, j]) if _ok(float(OPraw[i, j])) else None,
                     }
-                    buy_value += alloc
-                cash -= alloc * len(buys)
+                    buy_value += ba
+                    cash -= ba
 
             n_rebalances += 1
             if eq_pre > 0:
                 turnover_list.append((sell_value + buy_value) / (2.0 * eq_pre))
+            intended = sell_intended + buy_intended
+            if intended > 0:
+                fill_ratios.append((sell_value + buy_value) / intended)
 
         # ---- 收盘估值：持仓按 close_adj，停牌(NaN)沿用最近有效价 ----
         eq = cash
@@ -276,16 +359,20 @@ def run_portfolio_backtest(factor_name, start=None, end=None, top_n=50,
             eq += pos["units"] * pos["last_adj"]
         nav[i] = eq
         hold_counts[i] = len(holdings)
+        if eq > 0:
+            cash_frac[i] = cash / eq
 
     # ------------------------------------------------------------------
     # 序列与统计
     # ------------------------------------------------------------------
-    nav_s = pd.Series(nav, index=dates)
+    nav_s = pd.Series(nav / capital, index=dates)   # 归一到起点 1.0（口径与旧版一致）
     port_ret = nav_s.pct_change().fillna(0.0)
     dd = nav_s / nav_s.cummax() - 1.0
 
-    # 基准：全市场等权日收益的净值（首日记 0，与组合净值同起点 1.0）
-    bench_ret = panel.returns.loc[dates].mean(axis=1).astype(np.float64).fillna(0.0)
+    # 基准：真实指数（qsys.index_data，数据缺失自动回退等权）；
+    # 首日记 0，与组合净值同起点 1.0
+    bench_ret_full, bench_label = qidx.benchmark_returns(benchmark, panel=panel)
+    bench_ret = bench_ret_full.reindex(dates).astype(np.float64).fillna(0.0)
     if len(bench_ret):
         bench_ret.iloc[0] = 0.0
     bench_nav = (1.0 + bench_ret).cumprod()
@@ -302,6 +389,9 @@ def run_portfolio_backtest(factor_name, start=None, end=None, top_n=50,
     excess_ann = ann_ret - bench_ann if (ann_ret == ann_ret and bench_ann == bench_ann) else float("nan")
     avg_holdings = float(hold_counts[1:].mean()) if n_days > 1 else float(hold_counts.mean())
     avg_turnover = float(np.mean(turnover_list)) if turnover_list else float("nan")
+    avg_fill_ratio = float(np.mean(fill_ratios)) if fill_ratios else float("nan")
+    with np.errstate(all="ignore"):
+        cash_drag = float(np.nanmean(cash_frac)) if np.isfinite(cash_frac).any() else float("nan")
 
     stats = {
         "ann_ret": _f(ann_ret),
@@ -314,6 +404,8 @@ def run_portfolio_backtest(factor_name, start=None, end=None, top_n=50,
         "avg_holdings": _f(avg_holdings),
         "avg_turnover_per_rebalance": _f(avg_turnover),
         "n_rebalances": int(n_rebalances),
+        "avg_fill_ratio": _f(avg_fill_ratio),
+        "cash_drag": _f(cash_drag),
     }
 
     # ---- 分年度：收益 / 超额 / 年内最大回撤 ----
@@ -358,10 +450,14 @@ def run_portfolio_backtest(factor_name, start=None, end=None, top_n=50,
             "rebalance": rebalance,
             "cost_bps": _f(cost_bps),
             "slippage_bps": _f(slippage_bps),
+            "universe_filter": universe_filter,
+            "benchmark": benchmark,
+            "max_participation": _f(max_participation),
+            "capital": _f(capital),
         },
         "run_at": now.strftime("%Y-%m-%d %H:%M:%S"),
         "n_days": int(n_days),
-        "benchmark_label": BENCHMARK_LABEL,
+        "benchmark_label": bench_label,
         "dates": [d.strftime("%Y-%m-%d") for d in dates],
         "nav": _flist(nav_s),
         "benchmark_nav": _flist(bench_nav),

@@ -89,6 +89,32 @@ cd /f/quant
 以上 `python` 均指 `C:/Users/Admin/scoop/apps/python/current/python.exe`。
 全量拉取可能仍在进行中：系统所有模块都容忍部分数据（缺失/损坏文件自动跳过）。
 
+## 开发与测试
+
+pytest 测试套件位于 `tests/`（契约见 ARCHITECTURE.md 第35节），只测稳定模块，
+不依赖网络、不写 `data/` 目录、可重复运行：
+
+```bash
+cd /f/quant
+"/c/Users/Admin/scoop/apps/python/current/python.exe" -m pip install pytest   # 首次
+"/c/Users/Admin/scoop/apps/python/current/python.exe" -m pytest -q            # 全量运行
+"/c/Users/Admin/scoop/apps/python/current/python.exe" -m pytest tests/test_indicators.py -q  # 单文件
+```
+
+| 文件 | 被测模块 | 覆盖点 |
+|---|---|---|
+| `tests/conftest.py` | — | 公共 fixture：合成 MockPanel（10股×300日随机游走OHLCV，duck-typing 实现契约第2节 Panel 属性）、`patched_panel`（monkeypatch `qsys.data.get_panel`）、手工K线工厂 `ohlcv_factory` |
+| `tests/test_indicators.py` | `qsys/indicators.py` | MA/BBI/BOLL/ATR/VMA 手工小样本对拍；MACD 恒等式与常数序列；KDJ/RSI 值域与走平边界（RSV/RSI=50）；detect_gaps 手工缺口（回补/未回补/阈值过滤）；support_resistance 与 volume_profile 的空表/3行/h==l 边界 |
+| `tests/test_jsonutil.py` | `webapp/jsonutil.py` | clean_json 全类型：原生标量、NaN/Inf→None、numpy 标量/数组、pandas Timestamp/Series/Index、嵌套容器、未知对象转 str、`json.dumps(allow_nan=False)` 可序列化 |
+| `tests/test_journal.py` | `qsys/journal.py` | FIFO 配对与部分成交拆分、汇总统计与累计盈亏序列、录入校验错误（code/side/date/price/shares）、增删查；`JOURNAL_PATH` monkeypatch 到 tmp_path，数据层依赖全部 mock |
+| `tests/test_universe.py` | `qsys/universe.py` | tradeable_mask 三开关（exclude_st / min_list_days / require_volume）独立与组合逻辑、晚上市/停牌构造、risk_codes ST识别 |
+| `tests/test_factor_registry.py` | `qsys/factor.py` | load_all_factors 注册数量≥34、meta 结构与排序、同名覆盖、compute_factor 返回类型校验（非 DataFrame 抛 TypeError）、防未来函数冒烟（截断末日重算） |
+| `tests/test_data.py` | `qsys/data.py` | 真实文件 `data/kline/000001.SZ.parquet` 只读：qfq 最后一日==原始价、qfq/hfq 复权不变式、limit 截取、缺失代码返回 None（文件缺失自动 skip） |
+
+约定：新增测试沿用 conftest 的合成 panel / monkeypatch 方式，禁止读写真实
+`data/` 缓存（`test_data.py` 的只读真实文件用例除外）；本轮正被编辑的
+`qsys/backtest.py`、`qsys/portfolio.py`、`qsys/timing.py` 暂不纳入测试。
+
 ## 目录结构
 
 ```

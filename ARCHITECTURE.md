@@ -638,3 +638,258 @@ stock.js 修改（本期该文件归本模块独占）：
 - 全量Panel可能正在重建（~9000只），读panel失败等60秒重试一次再报错
 - 新因子文件禁止 import qsys.indicators（宽表自行实现）；禁止未来函数；除零/NaN防护
 - stock.js 由§22/23模块独占修改；factor.js/portfolio.js/style.css 由§24模块独占修改
+
+---
+
+# v4 扩展契约（基本面/真实基准/合成/事件驱动/自动化/归因/测试/broker）
+
+## 26. 已由主会话实现（agent直接用，勿改）
+
+- `qsys/universe.py`：`tradeable_mask(panel=None, exclude_st=True, min_list_days=120, require_volume=True) -> DataFrame(date x code, bool)`；`risk_codes(codes=None) -> set`
+- `qsys/index_data.py`：`list_available() -> [{code,name}]`；`load_index_kline(code, limit=None)`；`benchmark_returns(benchmark="equal"或指数代码, panel=None) -> (ret_series, label)`（指数缺失自动回退等权）；`COMMON_BENCHMARKS` = 000300.SH/000905.SH/000852.SH/000001.SH/399006.SZ/899050.BJ
+- index.html 由主会话加 composite(多因子合成) tab 与 script 标签
+
+## 27. 数据扩展脚本（scripts/pull_index_data.py, pull_dividend.py, pull_minutes.py + qsys/quality.py + webapp/routers/quality.py + qsys/factors/builtin_dividend.py）
+
+全部参考 pull_industry_data.py 风格（复用ad_common、串行、日志到data/logs/）：
+- pull_index_data.py：直接用 §26 六大指数代码，query_kline 日线 2013至今 → data/index/{code}.parquet（结构同个股K线，含close）；另拉 get_index_constituent(['000300.SH','000905.SH']) 存 data/index/constituents.parquet（列名自适应，参考pull_industry的做法）
+- pull_dividend.py：全A股 get_dividend → data/extras/dividend.parquet（长表原样列名，打印首个返回columns，dict返回则加code列展开）
+- pull_minutes.py：--code 600519.SH --days 30 --period 5m 按需拉分钟线 → data/minutes/{code}_{period}.parquet（覆盖写）
+- qsys/quality.py：data_quality_report(force=False) -> dict 巡检：panel最新日期、逐股缺日率（对比全市场交易日，输出最差10只列表）、复权因子日跳变大于50%的异常清单、最新日零成交占比、财务文件覆盖率；结果缓存 data/quality_report.json
+- routers/quality.py：GET /api/quality/report?force=false（clean_json+try/except模式）
+- builtin_dividend.py：股息率因子 div_yield_12m（近12月每股分红合计/现价，用 data/extras/dividend.parquet 按登记日/除权日生效，列名启发式适配；数据缺失返回全NaN并在docstring说明）category="fundamental"
+
+## 28. 基本面因子（qsys/fundamental.py + qsys/factors/builtin_fundamental.py）
+
+fundamental.py —— PIT日频宽表构建器（防未来函数的关键）：
+```python
+def build_fund_panel(force=False) -> dict   # 缓存 data/fund_panel/{field}.parquet + meta.json
+def get_fund(field) -> DataFrame            # 懒加载缓存，date x code, float32
+```
+构建逻辑：逐股读三大报表parquet（容错），筛 STATEMENT_TYPE==1(合并报表，注意类型可能是str或int都兼容)，按报告期排序；每条记录在**公告日**(ACTUAL_ANN_DATE优先，缺失用ANN_DATE)生效（PIT），ffill 成日频对齐 panel.dates。字段（TTM=当期累计+上年年报-上年同期累计，Q4即年报值；上年缺失该期NaN）：
+net_profit_ttm(NET_PRO_EXCL_MIN_INT_INC), revenue_ttm(TOT_OPERA_REV缺失用OPERA_REV), ocf_ttm(NET_CASH_FLOWS_OPERA_ACT), equity(TOT_SHARE_EQUITY_EXCL_MIN_INT), assets(TOTAL_ASSETS), liab(TOTAL_LIAB), cost_ttm(LESS_OPERA_COST的TTM), net_profit_yoy(利润TTM同比), revenue_yoy(营收TTM同比)
+市值：mktcap = panel.close × shares（shares用 qsys.neutralize.build_shares_table 缓存）
+
+builtin_fundamental.py —— @factor注册12个，category="fundamental"：
+ep_ttm(利润TTM/市值), bp(净资产/市值), sp_ttm(营收TTM/市值), ocfp_ttm(现金流TTM/市值), roe_ttm(利润TTM/净资产), roa_ttm(利润TTM/总资产), gross_margin_ttm((营收-成本)TTM/营收TTM), debt_ratio_neg(负债/资产取负), profit_yoy, revenue_yoy, profit_accel(利润同比的4季度变化), size_neg(-ln市值)
+验证：build后对 ep_ttm/roe_ttm 跑 run_backtest(start="20220101", save=False) 打印IC；PIT自检：抽1只股票打印其某字段的变化日期，确认==公告日而非报告期末。
+
+## 29. 回测引擎升级（EDIT qsys/backtest.py, qsys/portfolio.py, webapp/routers/portfolio.py —— 本模块独占这三个文件）
+
+backtest.py：run_backtest 加参数 universe_filter=True（默认True，用 qsys.universe.tradeable_mask 把 F 中不可交易股置NaN；params记录该参数）。其余字段/逻辑不变。
+portfolio.py：run_portfolio_backtest 加参数：
+- universe_filter=True 同上（排名前剔除）
+- benchmark="equal"：用 qsys.index_data.benchmark_returns，结果加 benchmark_label 字段
+- max_participation=0.1：成交量约束——单票买入金额上限=次日成交额×参与率，实际买入取min(目标额,上限)，不足留现金；卖出同理受限，卖不完次日继续卖（挂起队列）；stats 加 avg_fill_ratio(平均成交达成率) 和 cash_drag(平均现金占比)
+routers/portfolio.py：body透传全部新参数（universe_filter/benchmark/max_participation）。
+验证：TestClient 分别跑 max_participation=1.0 和 0.05（因子用 amihud_20，start=20250101, top_n=20），打印两组 ann_ret/avg_fill_ratio 证明约束生效且有差异。
+
+## 30. 多因子合成（qsys/composite.py + webapp/routers/composite.py + webapp/static/js/composite.js）
+
+composite.py：
+```python
+def factor_corr_matrix(names, start=None, end=None) -> dict
+    # 各因子截面rank后，逐对取共同有效样本的时序平均截面相关 → {"names":[...],"matrix":[[...]]}
+def build_composite(name, components, weighting="equal", orthogonalize=False, save=True) -> dict
+    # weighting: equal|ic|icir（ic/icir用近120日滚动IC均值定权，IC为负的因子自动取反，记录flips)
+    # orthogonalize=True: 截面zscore后按components顺序施密特正交（逐日回归取残差）
+    # 合成结果注册为因子 comp_{name}（category="composite"），配置存 data/composites/{name}.json
+def load_composites()   # 扫描data/composites/*.json重新注册（容错）；routers/composite.py import时调用
+def list_composites() / def delete_composite(name)
+```
+routers/composite.py：GET /api/composite/corr?names=a,b,c、POST /api/composite/build（body={name,components,weighting,orthogonalize}）、GET /api/composite/list、DELETE /api/composite/{name}。构建后用现有 POST /api/backtest {"factor":"comp_xxx"} 即可回测。
+composite.js：Q.pages.composite={title:"多因子合成",mount}——因子多选器（按category分组checkbox，调GET /api/factors）、「计算相关性」→矩阵热力表格（|r|>0.7高亮警示）、合成表单（名称/加权方式select/正交checkbox）、「构建」→成功后展示已注册因子名并给出跳转因子实验室回测的链接按钮（#/factor）、已有合成因子列表+删除。参照其他页面范式（Q契约/loading/toast）。
+
+## 31. 事件驱动回测（qsys/event_bt.py + EDIT qsys/timing.py —— timing.py本模块独占）
+
+event_bt.py 单标的轻量事件驱动框架：
+```python
+class Strategy:
+    params = {}
+    def on_bar(self, ctx, bar): ...   # t日收盘后调用，bar含date/open/high/low/close/volume/amount
+class Context:
+    # ctx.position(0或1), ctx.buy(), ctx.sell(), ctx.entry_price, ctx.days_held,
+    # ctx.set_stop(price), ctx.set_trailing_stop(pct), ctx.set_take_profit(price),
+    # ctx.history(n) -> 截至当日的近n行df切片（严禁未来数据）
+def run_event_backtest(code, strategy_key, params=None, start=None, end=None, cost_bps=15.0, slippage_bps=10.0) -> dict   # 返回结构与§23 timing一致
+```
+执行：buy/sell 于 t+1 开盘成交（涨跌停/停牌规则同§23）；stop/trailing/take_profit 在持仓期每日盘中检查，触发按触发价成交（跳空劣于触发价则按开盘价，保守）。内置两个策略：
+- event_trailing 突破跟踪止损：突破lookback日最高收盘买入，移动止损trail_pct，params_schema={"lookback":60,"trail_pct":0.08}
+- event_atr_stop ATR止损动量：站上MA20且创20日新高买入，止损=入场-2×ATR14，止盈=入场+4×ATR14，params_schema={"ma":20,"atr_n":14,"stop_mult":2,"profit_mult":4}
+timing.py 修改（最小侵入）：list_strategies() 加这两项；run_timing_backtest 对这两个key转调 run_event_backtest。前端零改动（策略下拉动态渲染）。
+验证：TestClient POST /api/timing/backtest 两个新策略各跑一次（600519.SH, start=20220101），打印n_trades/ann_ret/max_dd，确认止损单在trades明细中体现（有亏损被截断在~8%/2ATR附近）。
+
+## 32. 自动化调度+推送（scripts/daily_pipeline.py + qsys/notify.py + webapp/routers/pipeline.py + scripts/setup_schedule.ps1 + EDIT webapp/static/js/datamgmt.js —— datamgmt.js本模块独占）
+
+- daily_pipeline.py：串行执行 ①update_daily.py子进程（继承环境变量）②data.build_panel(force=True) ③screener.scan(force=True) ④review.market_review(force=True) ⑤quality.data_quality_report(force=True) ⑥notify.send(摘要：情绪分/涨停数/各信号命中数/质量异常数)。每步try/except记录并继续；日志data/logs/pipeline.log；结束写data/pipeline_status.json {"last_run","ok","steps":[{name,ok,msg,seconds}]}
+- notify.py：读data/notify_config.json（不存在=禁用静默）；send(title,text)依次尝试dingtalk_webhook/wecom_webhook/feishu_webhook（markdown格式，urllib.request实现不新增依赖）和smtp配置；生成data/notify_config.example.json模板（空值，不含真实密钥）
+- routers/pipeline.py：GET /api/pipeline/status（读status json+检测pipeline进程是否在跑）、POST /api/pipeline/run（Popen启动daily_pipeline.py，重入保护，AD_*缺失时返回started:false说明）
+- setup_schedule.ps1：schtasks /Create 注册周一至五17:00跑daily_pipeline.py（任务名QuantDailyPipeline，注释说明需先把AD_*设为用户级环境变量：setx命令示例）；-Remove参数卸载；脚本开头注释使用说明，只生成命令并执行注册（用户手动运行此脚本时才注册）
+- datamgmt.js 修改：新增"自动化流水线"卡片：GET /api/pipeline/status 展示上次运行时间+各步骤✓/✗+耗时；「立即运行」按钮（POST run后轮询status）；计划任务安装提示（powershell命令一行）；新增"数据质量"卡片：GET /api/quality/report 展示巡检结果（异常项红色）
+
+## 33. 收益归因+walk-forward（qsys/attribution.py + webapp/routers/attribution.py + EDIT webapp/static/js/portfolio.js —— portfolio.js本模块独占）
+
+attribution.py：
+```python
+def attribute_portfolio(result_id) -> dict
+    # 读data/portfolio_results/{id}.json 的dates+nav→组合日收益r_p；
+    # 解释变量：MKT=等权市场收益、SMB=size小减大多空(用-ln市值分5组Q1-Q5等权差，
+    # 市值=close×shares)、MOM=mom_20分组多空；OLS: r_p ~ α+β1MKT+β2SMB+β3MOM
+    # → {"alpha_ann","beta_mkt","beta_smb","beta_mom","r2","resid_sharpe",
+    #    "industry_corr_top5":[{industry_name,corr}]}（对31个申万行业等权收益算相关取top5）
+def walk_forward(factor_name, n_splits=4, **kw) -> dict
+    # 时间等分n段：每段i>=2用第i-1段做IS、第i段做OOS各跑run_backtest(save=False)
+    # → {"splits":[{"period","ic_is","ic_oos","ls_sharpe_is","ls_sharpe_oos"}],
+    #    "oos_is_ratio": mean(|ic_oos|)/mean(|ic_is|)}
+```
+routers/attribution.py：GET /api/attribution/{result_id}、POST /api/walkforward。
+portfolio.js 修改：结果区加「收益归因」按钮→归因卡片行（α年化/三个β/R²，各带q-tip解释：α=剔除市场和风格暴露后的真实超额）+行业相关top5小表。walk-forward不做UI（返回中说明API用法即可）。
+
+## 34. 模拟盘/实盘对接（qsys/broker/包 + webapp/routers/broker.py）
+
+- qsys/broker/__init__.py、paper.py、qmt_adapter.py
+- paper.py：
+```python
+def generate_orders(factor_name, top_n=20, capital=1000000.0, universe_filter=True) -> list
+    # 最新因子截面top_n目标持仓 vs data/broker/paper_positions.json 当前持仓
+    # → [{code,name,side,shares(100整数倍),ref_price(最新收盘),amount}]
+def execute_paper(orders) -> dict    # 按ref_price成交更新positions，并逐笔写入
+    # qsys.journal.add_trade(note="paper")——交易日志页直接可见
+def export_orders_csv(orders) -> str # data/broker/orders_{date}.csv（GBK编码方便Excel）
+def get_positions() -> dict
+```
+- qmt_adapter.py：xtquant封装骨架（connect/order_stock/query_positions），顶部醒目注释**未经实测（本机无QMT环境）**+安装配置文档；import xtquant失败时函数抛RuntimeError提示安装
+- routers/broker.py：POST /api/broker/orders/generate、POST /api/broker/orders/execute-paper、GET /api/broker/positions。无独立前端页。
+
+## 35. 测试套件（tests/目录）
+
+先 pip install pytest（用完整python路径 -m pip）。只测本轮**不被编辑**的稳定模块，不依赖网络，不污染data/：
+- tests/conftest.py：合成小panel fixture（构造10股×300日随机游走OHLCV的mock Panel对象，monkeypatch qsys.data.get_panel）
+- test_indicators.py：ma/bbi/macd/kdj/rsi/boll手工小样本对拍；detect_gaps/support_resistance边界（空/3行/h==l）
+- test_jsonutil.py：clean_json全类型
+- test_journal.py：FIFO配对/部分成交/校验错误（monkeypatch存储路径到tmp_path）
+- test_universe.py：tradeable_mask三开关逻辑（用conftest的mock panel+monkeypatch list_codes）
+- test_factor_registry.py：load_all_factors数量>=34、meta结构、compute返回类型校验
+- test_data.py：load_kline真实文件qfq口径（最后一日qfq==原始close）、limit参数
+运行 pytest -q 全绿；EDIT README.md 加"开发与测试"一节（本模块独占README）。
+
+## 36. v4 通用约束
+
+- 独占编辑权：§29→backtest.py/portfolio.py/routers/portfolio.py；§31→timing.py；§32→datamgmt.js；§33→portfolio.js；§35→README.md；其余均为新文件
+- 拉数脚本只写不跑（主会话统一串行执行）；验证用TestClient不重启8088
+- 日期先str()再pd.to_datetime；float32；除零NaN防护；panel读取失败等60s重试一次
+
+---
+
+# v5 扩展契约（机构级复盘重构 + 龙头战法）
+
+## 37. 机构级复盘重构（重写 qsys/review.py + webapp/static/js/review.js —— 本模块独占这两个文件；routers/review.py 不改）
+
+对标机构交易员每日复盘框架，market_review(date=None, force=False) **函数签名与缓存模式保持不变**
+（daily_pipeline依赖此签名），返回结构全面升级为：
+
+```json
+{"as_of": "...",
+ "sentiment": {  // 保留v2全部字段（score/limit_up/limit_down/streak_dist/broken_rate/
+                 // adv/dec/adv_dec_ratio/total_amount/amount_pctile），新增：
+   "cycle_stage": "启动期|发酵期|高潮期|退潮期|冰点期",
+   "cycle_evidence": ["高度5板且涨停数处近20日高位", ...],   // 规则判定依据，2-4条
+   "limit_premium": 0.021,        // 涨停溢价：昨日涨停股今日平均收益（打板赚钱效应核心指标）
+   "promote_rate_1to2": 0.35,     // 晋级率：昨日首板今日继续涨停占比
+   "promote_rate_2plus": 0.5,     // 昨日2板及以上今日晋级占比
+   "max_streak": 6                // 当日最高连板
+ },
+ "sentiment_series": {"dates":[...20日], "scores":[...], "limit_premium":[...], "limit_counts":[...]},
+ "main_lines": [   // 主线板块 top5：按板块内近1日涨停家数+板块5日涨幅+资金流综合排序
+   {"industry_code","industry_name","limit_up_today":N,"limit_up_5d":N,"ret_5d":..,
+    "flow_ratio":..,"days_as_leader":N,   // 作为涨停数最多板块的连续天数
+    "leader_stock":{"code","name","streak"}}],   // 该板块当前最高连板股
+ "ladder": [...],   // 保留：涨停梯队（含industry_name字段——新增所属行业）
+ "lhb_insight": {   // 龙虎榜透视（qsys.extras.lhb_by_date；无数据时null）
+   "net_buy_top":[{"code","name","net_buy","reason"}...10条],   // 按席位买卖金额汇总净买入
+   "institution_active":[{"code","name","inst_buy_seats","inst_sell_seats"}...],  // TRADER_NAME含"机构专用"
+   "as_of_note":"龙虎榜为T日盘后披露"},
+ "margin_trend": {"dates":[...20日],"balance":[...],"chg_1d":..},  // 两融余额（data/extras/margin_summary.parquet 沪深合计SUM_MARGIN_TRADE_BALANCE）
+ "style_compass": { // 风格罗盘：市值三分组（close×shares，shares用neutralize缓存）等权收益
+   "size":{"large":{"ret_1d":..,"ret_5d":..},"mid":{...},"small":{...}},
+   "industry_top":[{"industry_name","ret_1d"}...3],"industry_bottom":[...3]},
+ "watch_tomorrow": [  // 明日关注（自动生成≤15条）：主线板块最高连板+主线板块今日首板+
+                      // 主线板块中今日放量突破（复用screener缓存的vol_breakout∩主线成员）
+   {"code","name","industry_name","reason":"主线龙头/首板卡位/放量突破","streak":N,"close":..}],
+ "notes": [...]  // 保留近似口径说明
+}
+```
+情绪周期规则判定（写在代码注释里，输出evidence）：
+高潮期=最高连板>=5且涨停数处近20日80%分位以上且溢价>0.01；退潮期=溢价<0或(炸板率>0.4且涨停数5日下降)；
+冰点期=涨停数处近20日20%分位以下且溢价<0；启动期=溢价由负转正且涨停数回升且高度<=3；其余=发酵期。
+优先级：冰点>退潮>高潮>启动>发酵。
+
+review.js 全面重排（机构复盘动线，自上而下）：
+① 顶栏：日期+情绪周期阶段大badge（各阶段配色：冰点蓝/启动青/发酵黄/高潮红/退潮紫）+evidence小字
+② 赚钱效应四联卡：涨停溢价(大数字带色)/1进2晋级率/2板+晋级率/最高连板
+③ 大盘温度：情绪分温度计+20日情绪分与涨停溢价双轴折线
+④ 主线板块卡片行：每条显示板块名/今日涨停数/5日涨幅/持续天数badge/龙头股(点击跳个股)
+⑤ 涨停梯队（保留，加行业列）+右侧龙虎榜透视两个小表（净买/机构动向；无数据显示提示）
+⑥ 风格罗盘（大中小盘1日/5日收益六格）+两融余额20日小折线
+⑦ 明日关注表：reason用不同色badge，行点击跳个股，右上角"复制代码列表"按钮
+所有近似指标保留≈角标。空数据/接口错误逐区块降级不整页崩。
+
+## 38. 龙头战法（qsys/leader.py + webapp/routers/leader.py + webapp/static/js/leader.js）
+
+**核心思想**：龙头行业=近期涨停聚集+资金流入+相对强度领先的行业；行业龙头=行业内先涨、
+涨幅领先、量能占比大、涨停次数多的个股。"大概率上涨"不做承诺，由历史月度回测的胜率实证回答。
+
+qsys/leader.py：
+```python
+def industry_metrics_history(window=20) -> dict of DataFrame
+    # 一次性算出全部时序矩阵（date × industry）：limit_up_count_5d(板块内近5日涨停家数),
+    # ret_20d, rel_20d(相对全市场), flow_ratio(同sector定义), member_newhigh_ratio
+    # (成员创60日新高占比)。行业mapping用 sector.load_industry_mapping()（None时board fallback）。
+    # 涨停判定按板别阈值（复用各模块相同实现口径）。内存缓存。
+def industry_leader_score(date=None) -> list
+    # 某日行业龙头得分：0.3*z(limit_up_count_5d)+0.25*z(rel_20d)+0.2*z(flow_ratio)
+    # +0.15*z(newhigh_ratio)+0.1*z(ret_5d)，clip±3 → 排序
+    # [{"industry_code","industry_name","score","rank",各组件值,"n_members"}]
+def stock_leader_score(industry_code, date=None, top=10) -> list
+    # 行业内个股龙头分：0.3*行业内ret_20d分位+0.25*近10日涨停次数(cap3,/3归一)
+    # +0.2*成交额5日行业占比分位+0.15*是否创60日新高+0.1*行业内超额ret_20d分位
+    # → [{"code","name","score",组件明细,"streak"(当前连板),"close","ret_20d"}]
+def leader_candidates(date=None, top_ind=3, top_stock=3) -> dict
+    # 快照：top_ind个龙头行业各取top_stock只龙头股
+    # {"as_of","industries":[{行业信息+leaders:[个股列表]}],
+    #  "flat":[{code,name,industry_name,ind_rank,stock_rank,score,reason_tags:["行业第1","20日涨幅行业前5%","近10日3次涨停","创60日新高"中命中的]}]}
+def run_leader_backtest(start=None, end=None, top_ind=3, top_stock=3,
+                        cost_bps=30.0, benchmark="equal") -> dict
+    # 月度调仓：每月首个交易日，用截至上月末数据算 leader_candidates → 等权买入
+    # （月首开盘价成交；开盘涨停跳过顺延该行业下一名；停牌同理）→ 持有至当月最后交易日收盘
+    # → 月收益。基准用 index_data.benchmark_returns 聚合成月度。
+    # 返回：{"params","months":[{"month":"2024-01","stocks":[{code,name,industry_name,ret}],
+    #   "ret":..,"bench_ret":..,"excess":..,"win":bool,"excess_win":bool}],
+    #  "stats":{"n_months","win_rate"(月收益>0占比),"excess_win_rate","avg_month_ret",
+    #   "avg_excess","ann_ret","ann_excess","max_dd"(月度净值口径),"best_month","worst_month"},
+    #  "nav":{"months":[...],"strategy":[...],"benchmark":[...]},
+    #  "yearly":[{"year","win_rate","avg_month_ret","excess"}]}
+    # 全历史2013至今约160个月，industry_metrics_history一次算好后逐月查询，目标总耗时<60s
+```
+routers/leader.py：GET /api/leader/today?top_ind=3&top_stock=3（leader_candidates，10分钟缓存）、
+GET /api/leader/industry/{code}/stocks?date=（stock_leader_score）、
+POST /api/leader/backtest（run_leader_backtest，threading.Lock防并发，结果存
+data/leader_results/{id}.json，另实现 GET /api/leader/results 列表 + GET /api/leader/results/{id}）。
+
+leader.js（Q.pages.leader={title:"龙头掘金",mount}，index.html已由主会话加tab）双区布局：
+① "今日龙头"区：龙头行业排行卡片（得分/组件雷达用简单柱状/成员数），点击展开该行业龙头股表
+   （得分明细列+reason_tags badge+点击跳个股）；顶部"战法候选"汇总表（flat列表，
+   reason_tags彩色badge），注明"候选=历史规律筛选，胜率见下方回测，不构成建议"
+② "战法回测"区：参数表单(top_ind/top_stock/起止/成本)+「运行回测」（可能30-60s，loading提示）→
+   统计卡：月胜率/超额月胜率/平均月收益/年化/年化超额/最大回撤（全带q-tip）→
+   月度收益柱状图（正红负绿，叠加基准折线）→ 累计净值vs基准 →
+   分年度表 → 月度明细可展开表（每月选股与各自收益）；历史结果下拉。
+
+## 39. v5 通用约束
+
+- v4的9个agent正在并行修改 backtest/portfolio/timing/datamgmt/portfolio.js 等文件，
+  v5两模块**绝不触碰这些文件**；只写§37/38各自列出的文件
+- market_review 签名/缓存路径不变；routers/review.py 不改（透传已足够）
+- 涨停/板别阈值、mfv资金流等口径与既有模块一致（主板10创业科创20北交30，触发线9.8/19.8/29）
+- 数据可能缺失的依赖（lhb/margin/industry/shares）全部优雅降级为null并在前端显示占位
+- 日期先str()再to_datetime；解释器与TestClient验证约定同前

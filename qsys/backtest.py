@@ -21,6 +21,7 @@ import pandas as pd
 
 from qsys import data
 from qsys import neutralize as qneu
+from qsys import universe as quniv
 from qsys.factor import compute_factor, load_all_factors
 
 # 回测结果落盘目录
@@ -145,8 +146,9 @@ def _perf_stats(r):
 # ---------------------------------------------------------------------------
 
 def run_backtest(factor_name, start=None, end=None, quantiles=5, horizon=1,
-                 cost_bps=0.0, min_stocks=100, save=True, neutral=None):
-    """单因子回测。返回 JSON 安全 dict，字段严格遵守 ARCHITECTURE.md 第5/16节。
+                 cost_bps=0.0, min_stocks=100, save=True, neutral=None,
+                 universe_filter=True):
+    """单因子回测。返回 JSON 安全 dict，字段严格遵守 ARCHITECTURE.md 第5/16/29节。
 
     参数：
         factor_name: 已注册因子名
@@ -157,6 +159,9 @@ def run_backtest(factor_name, start=None, end=None, quantiles=5, horizon=1,
         min_stocks:  当日有效截面股票数下限，不足则跳过该日
         save:        True 时写 data/backtest_results/{id}.json
         neutral:     中性化维度列表，如 ["industry","size"]（第16节）；None=不中性化
+        universe_filter: True（默认，v4 有意的行为改进）时用 qsys.universe.tradeable_mask
+                     把不可交易股（ST/退市标记、次新、停牌/零成交）的因子值置 NaN，
+                     使其不进入截面 IC 与分层；params 中记录该开关
     """
     quantiles = int(quantiles)
     horizon = int(horizon)
@@ -172,6 +177,11 @@ def run_backtest(factor_name, start=None, end=None, quantiles=5, horizon=1,
     F = compute_factor(factor_name, panel)
     # 对齐到 panel 的全日期/全代码，防止因子自行裁剪过
     F = F.reindex(index=panel.dates, columns=panel.close.columns)
+
+    # 股票池过滤（契约第29节）：不可交易处的因子值置 NaN，排名/IC 前剔除
+    universe_filter = bool(universe_filter)
+    if universe_filter:
+        F = F.where(quniv.tradeable_mask(panel))
 
     # 区间过滤只作用在因子端；前向收益先在全量日期上算好再对齐，
     # 这样 end 附近的 fwd 仍能用到 end 之后的真实行情
@@ -277,6 +287,7 @@ def run_backtest(factor_name, start=None, end=None, quantiles=5, horizon=1,
             "horizon": horizon,
             "cost_bps": _f(cost_bps),
             "neutral": list(neutral) if neutral else None,
+            "universe_filter": universe_filter,
         },
         "run_at": now.strftime("%Y-%m-%d %H:%M:%S"),
         "n_days": int(len(dates)),

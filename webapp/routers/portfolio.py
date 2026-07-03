@@ -38,6 +38,8 @@ def api_portfolio_backtest(payload: Optional[dict] = None):
         factor = payload.get("factor")
         if not factor:
             return JSONResponse(status_code=500, content={"error": "缺少 factor 字段"})
+        # v4 新参数（契约第29节）；不带这些字段的旧 body 完全兼容
+        uf = payload.get("universe_filter")
         with _backtest_lock:
             result = qpf.run_portfolio_backtest(
                 str(factor),
@@ -47,6 +49,10 @@ def api_portfolio_backtest(payload: Optional[dict] = None):
                 rebalance=str(payload.get("rebalance") or "W"),
                 cost_bps=_num(payload.get("cost_bps"), 15.0),
                 slippage_bps=_num(payload.get("slippage_bps"), 10.0),
+                universe_filter=True if uf is None else bool(uf),
+                benchmark=str(payload.get("benchmark") or "equal"),
+                max_participation=_num(payload.get("max_participation"), 0.1),
+                capital=_num(payload.get("capital"), 100_000_000.0),
             )
         return JSONResponse(content=clean_json(result))
     except Exception as e:  # noqa: BLE001 —— 契约要求兜住一切异常返回500

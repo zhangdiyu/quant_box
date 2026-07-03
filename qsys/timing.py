@@ -177,12 +177,22 @@ _STRATEGIES = {
 }
 
 
+# v4（§31）：事件驱动策略 key，run_timing_backtest 转调 qsys.event_bt
+_EVENT_KEYS = ("event_trailing", "event_atr_stop")
+
+
 def list_strategies():
     """策略清单（前端动态渲染参数表单用）。"""
-    return [
+    out = [
         {"key": k, "name": v["name"], "desc": v["desc"], "params_schema": v["params_schema"]}
         for k, v in _STRATEGIES.items()
     ]
+    try:
+        from qsys import event_bt
+        out.extend(event_bt.list_event_strategies())
+    except Exception:
+        pass  # event_bt 异常不影响原有策略清单
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -205,8 +215,13 @@ def run_timing_backtest(code, strategy="macd", params=None, start=None, end=None
                         cost_bps=15.0, slippage_bps=10.0):
     """单标的择时回测（契约第23节）。参数非法/数据不足时 raise ValueError。"""
     strategy = str(strategy or "macd").strip().lower()
+    if strategy in _EVENT_KEYS:  # v4（§31）：事件驱动策略转调 event_bt，返回结构一致
+        from qsys import event_bt
+        return event_bt.run_event_backtest(
+            code, strategy, params=params, start=start, end=end,
+            cost_bps=cost_bps, slippage_bps=slippage_bps)
     if strategy not in _STRATEGIES:
-        raise ValueError(f"未知策略 {strategy}，可选: {sorted(_STRATEGIES)}")
+        raise ValueError(f"未知策略 {strategy}，可选: {sorted(list(_STRATEGIES) + list(_EVENT_KEYS))}")
     sdef = _STRATEGIES[strategy]
     # 合并默认参数
     merged = {p["key"]: p["default"] for p in sdef["params_schema"]}

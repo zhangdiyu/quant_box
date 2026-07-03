@@ -9,6 +9,15 @@
   'use strict';
 
   const PY_CMD = '"C:\\Users\\Admin\\scoop\\apps\\python\\current\\python.exe" scripts/pull_industry_data.py';
+  // 计划任务安装命令（一行 powershell，用户手动运行）
+  const SCHEDULE_CMD = 'powershell -ExecutionPolicy Bypass -File F:\\quant\\scripts\\setup_schedule.ps1';
+  // 流水线步骤 key → 中文名
+  const PIPE_STEP_LABELS = {
+    update_daily: '行情更新', build_panel: '重建Panel', screener: '信号扫描',
+    review: '每日复盘', quality: '质量巡检', notify: '推送摘要'
+  };
+  // 质量报告中视为"异常项"的字段名模式（命中且非空时标红）
+  const QUALITY_ANOMALY_RE = /anomal|worst|jump|issue|error|abnormal|zero|missing/i;
 
   function esc(s) {
     return String(s == null ? '' : s)
@@ -46,6 +55,7 @@
   // 轮询句柄（防止重复渲染时开出多个并行轮询）
   let updateTimer = null;
   let rebuildTimer = null;
+  let pipelineTimer = null;
 
   // ---------- 数据更新：日志轮询（2s，running=false 停止） ----------
   function startUpdatePolling(root) {
@@ -103,6 +113,152 @@
       }
       return false;
     }, 2000);
+  }
+
+  // ---------- 自动化流水线卡片（GET /api/pipeline/status + POST /api/pipeline/run） ----------
+  function startPipelinePolling(root) {
+    if (pipelineTimer) { clearInterval(pipelineTimer); pipelineTimer = null; }
+    pipelineTimer = poll(root, async function () {
+      const r = await Q.api('/pipeline/status');
+      if (!root.isConnected) return true;
+      renderPipeline(root, r || {}, true);
+      if (r && r.running === false) {
+        const ok = !!(r.status && r.status.ok);
+        Q.toast(ok ? '流水线运行结束' : '流水线结束（部分步骤失败）', ok ? 'success' : 'warn');
+        loadQuality(root);  // 流水线可能刷新了质量报告
+        return true;        // 停止轮询
+      }
+      return false;
+    }, 3000);
+  }
+
+  function renderPipeline(root, r, fromPoll) {
+    const box = root.querySelector('#dm-pipeline-body');
+    if (!box) return;
+    const running = !!(r && r.running);
+    const st = (r && r.status) || null;
+
+    let html = '<div class="form-row">' +
+      '<button class="btn-primary" id="dm-btn-pipeline"' + (running ? ' disabled' : '') + '>' +
+      (running ? '流水线运行中…' : '立即运行') + '</button>' +
+      '<span class="dim">' +
+      (running ? '正在运行，每3秒刷新状态…'
+               : '更新→重建Panel→扫描→复盘→质量→推送，串行执行') +
+      '</span></div>';
+
+    if (st) {
+      html += '<div class="dim" style="margin:6px 0 4px">上次运行：' + esc(st.last_run || '-') + ' · 整体 ' +
+        (st.ok ? '<span class="badge badge-ok">成功</span>'
+               : '<span class="badge badge-warn">有失败</span>') + '</div>';
+      if (Array.isArray(st.steps) && st.steps.length) {
+        html += '<table class="tbl"><thead><tr><th>步骤</th><th>结果</th><th>耗时</th><th>说明</th></tr></thead><tbody>';
+        st.steps.forEach(function (s) {
+          html += '<tr><td>' + esc(PIPE_STEP_LABELS[s.name] || s.name) + '</td>' +
+            '<td>' + (s.ok ? '<span class="down">✓</span>' : '<span class="up">✗</span>') + '</td>' +
+            '<td>' + (s.seconds == null ? '-' : esc(String(s.seconds)) + 's') + '</td>' +
+            '<td class="dim">' + esc(s.msg || '') + '</td></tr>';
+        });
+        html += '</tbody></table>';
+      }
+    } else {
+      html += '<div class="dim">尚未运行过流水线（可点击「立即运行」或安装计划任务）</div>';
+    }
+
+    html += '<div class="dim" style="margin-top:8px">计划任务安装（周一至五 17:00 自动运行，手动执行一次）：<br/>' +
+      '<code>' + esc(SCHEDULE_CMD) + '</code></div>';
+
+    box.innerHTML = html;
+
+    const btn = box.querySelector('#dm-btn-pipeline');
+    btn.addEventListener('click', async function () {
+      btn.disabled = true;
+      try {
+        const res = await Q.api('/pipeline/run', { method: 'POST', body: {} });
+        if (!res || !res.started) {
+          Q.toast('流水线未启动: ' + ((res && res.reason) || '未知原因'), 'warn');
+          btn.disabled = false;
+          return;
+        }
+        Q.toast('流水线已启动', 'success');
+        btn.textContent = '流水线运行中…';
+        startPipelinePolling(root);
+      } catch (e) {
+        Q.toast('启动流水线失败: ' + ((e && e.message) || e), 'error');
+        btn.disabled = false;
+      }
+    });
+
+    // 服务器报告正在运行 → 接管轮询（轮询tick自身触发的重渲染不再重启计时器）
+    if (running && !fromPoll) startPipelinePolling(root);
+  }
+
+  async function loadPipeline(root) {
+    const box = root.querySelector('#dm-pipeline-body');
+    if (!box) return;
+    try {
+      const r = await Q.api('/pipeline/status');
+      if (!root.isConnected) return;
+      renderPipeline(root, r || {}, false);
+    } catch (e) {
+      if (box) box.innerHTML = '<div class="up">流水线状态加载失败: ' + esc((e && e.message) || e) + '</div>';
+    }
+  }
+
+  // ---------- 数据质量卡片（GET /api/quality/report，404=模块未就绪占位） ----------
+  function renderQuality(box, rep) {
+    if (!rep || typeof rep !== 'object' || Array.isArray(rep) || !Object.keys(rep).length) {
+      box.innerHTML = '<div class="dim">质量报告为空</div>';
+      return;
+    }
+    let rows = '';
+    Object.keys(rep).forEach(function (k) {
+      const v = rep[k];
+      let valHtml;
+      let bad = false;
+      if (Array.isArray(v)) {
+        bad = QUALITY_ANOMALY_RE.test(k) && v.length > 0;
+        valHtml = esc(String(v.length)) + ' 项';
+      } else if (v && typeof v === 'object') {
+        valHtml = '<span class="dim">' + esc(JSON.stringify(v).slice(0, 160)) + '</span>';
+      } else {
+        bad = QUALITY_ANOMALY_RE.test(k) && typeof v === 'number' && v > 0;
+        valHtml = esc(v == null ? '-' : String(v));
+      }
+      rows += '<tr><td class="dim">' + esc(k) + '</td><td>' +
+        (bad ? '<span class="up">' + valHtml + '</span>' : valHtml) + '</td></tr>';
+    });
+    box.innerHTML = '<table class="tbl"><tbody>' + rows + '</tbody></table>' +
+      '<details style="margin-top:8px"><summary class="dim">完整报告 JSON</summary>' +
+      '<pre class="log">' + esc(JSON.stringify(rep, null, 2)) + '</pre></details>';
+  }
+
+  async function loadQuality(root) {
+    const box = root.querySelector('#dm-quality-body');
+    if (!box) return;
+    box.innerHTML = '<div class="dim">加载质量报告…</div>';
+    let res;
+    try {
+      // 直接 fetch：需要区分 404（质量模块未就绪）与其他错误
+      res = await fetch('/api/quality/report');
+    } catch (e) {
+      if (root.isConnected) {
+        box.innerHTML = '<div class="up">质量报告加载失败: ' + esc((e && e.message) || e) + '</div>';
+      }
+      return;
+    }
+    if (!root.isConnected) return;
+    if (res.status === 404) {
+      box.innerHTML = '<div class="dim">质量模块未就绪（/api/quality/report 暂不可用，部署 qsys/quality.py 后自动生效）</div>';
+      return;
+    }
+    let data = null;
+    try { data = await res.json(); } catch (e) { /* 非JSON */ }
+    if (!res.ok || (data && data.error)) {
+      const msg = (data && (data.error || data.detail)) || ('HTTP ' + res.status);
+      box.innerHTML = '<div class="up">质量报告加载失败: ' + esc(String(msg)) + '</div>';
+      return;
+    }
+    renderQuality(box, data);
   }
 
   // ---------- 主渲染 ----------
@@ -167,6 +323,14 @@
       '<span id="dm-rebuild-status" class="dim">将 kline 逐股文件重建为宽表缓存（后台执行）</span>' +
       '</div></div>';
 
+    html += '</div>';
+
+    // 自动化流水线 + 数据质量卡片（异步填充，失败不影响本页其余部分）
+    html += '<div class="grid-2">';
+    html += '<div class="card"><div class="card-title">自动化流水线 <span class="sub">daily_pipeline.py</span></div>' +
+      '<div id="dm-pipeline-body"><div class="dim">加载流水线状态…</div></div></div>';
+    html += '<div class="card"><div class="card-title">数据质量 <span class="sub">/api/quality/report</span></div>' +
+      '<div id="dm-quality-body"><div class="dim">加载质量报告…</div></div></div>';
     html += '</div>';
 
     // 最近更新状态（state.json）
@@ -240,6 +404,10 @@
     Q.api('/data/rebuild-panel/status').then(function (r) {
       if (root.isConnected && r && r.running) startRebuildPolling(root);
     }).catch(function () { /* 忽略 */ });
+
+    // 自动化流水线 + 数据质量卡片（独立加载，互不影响）
+    loadPipeline(root);
+    loadQuality(root);
   }
 
   async function refresh(root) {

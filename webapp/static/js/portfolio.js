@@ -34,7 +34,15 @@
     exposure: "持仓时间占比",
     // 契约TIP表之外的本页补充文案
     holdings: "调仓期内平均持有股票数量，反映组合分散程度",
-    n_rebalances: "回测区间内的调仓总次数，次数越多成本累计越高"
+    n_rebalances: "回测区间内的调仓总次数，次数越多成本累计越高",
+    // 收益归因（v4契约§33）
+    alpha_ann: "α年化=剔除市场(MKT)和风格(SMB/MOM)暴露后的真实超额收益，是选股能力的核心证据",
+    beta_mkt: "对等权市场组合的暴露。≈1为满仓随大盘，<1防御，>1放大市场波动",
+    beta_smb: "小市值风格暴露(小减大)。显著为正说明收益部分来自押注小盘，而非纯选股",
+    beta_mom: "动量风格暴露(强减弱)。显著为正说明收益依赖追涨风格的延续",
+    r2: "三因子对组合日收益的解释度。越高说明收益越可被市场+风格解释，α占比越小",
+    resid_sharpe: "对冲掉三因子暴露后剩余收益的年化夏普，衡量α的稳定性。>1优秀",
+    ind_corr: "组合日收益与各行业等权日收益的相关系数top5，相关越高说明组合越集中押注该行业"
   };
 
   // 生成 q-tip 图标 HTML（tip 为空返回空串）
@@ -233,6 +241,13 @@
         " · 基准：" + esc(res.benchmark_label || "等权基准(全市场)") +
       "</div>" +
       '<div style="display:flex;gap:10px;flex-wrap:wrap;margin-bottom:12px;" id="pf-stats"></div>' +
+      '<div style="margin-bottom:12px;">' +
+        '<button class="btn" id="pf-attr-btn" style="padding:5px 16px;">收益归因</button>' +
+        '<span style="font-size:12px;color:#8b98a8;margin-left:10px;">' +
+          "三因子归因(MKT/SMB/MOM)：拆解组合收益中市场、市值、动量风格的贡献，看还剩多少真α" +
+        "</span>" +
+        '<div id="pf-attr" style="margin-top:10px;"></div>' +
+      "</div>" +
       '<div class="card" style="padding:8px;margin-bottom:12px;">' +
         '<h3 style="margin:2px 4px 6px;font-size:14px;">组合净值 vs ' + esc(res.benchmark_label || "等权基准(全市场)") + "（下副图：回撤）</h3>" +
         '<div id="pf-nav-chart" style="height:420px;"></div></div>' +
@@ -259,6 +274,79 @@
     renderNavChart(res);
     renderYearlyTable(res);
     renderHoldingsTable(res);
+
+    // 收益归因按钮：只在有已保存结果 id 时可点（save=False 的临时结果无法归因）
+    var attrBtn = state.root.querySelector("#pf-attr-btn");
+    if (res.id) {
+      attrBtn.addEventListener("click", function () { loadAttribution(res.id); });
+    } else {
+      attrBtn.disabled = true;
+      attrBtn.title = "结果未保存，无法归因";
+    }
+  }
+
+  // ---------- 收益归因（v4契约§33：GET /api/attribution/{id}） ----------
+
+  async function loadAttribution(rid) {
+    var box = state.root.querySelector("#pf-attr");
+    var btn = state.root.querySelector("#pf-attr-btn");
+    if (!box || !rid) return;
+    var seq = state.loadSeq;
+    btn.disabled = true;
+    box.innerHTML = loadingHTML("归因计算中（构建SMB/MOM因子模拟组合并回归）…");
+    try {
+      var a = await Q.api("/attribution/" + encodeURIComponent(rid));
+      if (seq !== state.loadSeq) return;
+      renderAttribution(a);
+    } catch (e) {
+      if (seq !== state.loadSeq) return;
+      Q.toast("收益归因失败：" + e.message, "error");
+      box.innerHTML = emptyHTML("收益归因失败：" + e.message);
+    } finally {
+      if (btn.isConnected) btn.disabled = false;
+    }
+  }
+
+  function renderAttribution(a) {
+    var box = state.root.querySelector("#pf-attr");
+    if (!a) { box.innerHTML = emptyHTML("归因结果为空"); return; }
+    var pctHtml = function (v) { return v == null || isNaN(v) ? "-" : Q.fmt.pct(v); };
+
+    var cards =
+      statCard("α年化", pctHtml(a.alpha_ann), TIP.alpha_ann) +
+      statCard("β 市场", nf(a.beta_mkt, 2), TIP.beta_mkt) +
+      statCard("β 市值(SMB)", nf(a.beta_smb, 2), TIP.beta_smb) +
+      statCard("β 动量(MOM)", nf(a.beta_mom, 2), TIP.beta_mom) +
+      statCard("R²", a.r2 == null || isNaN(a.r2) ? "-" : pctPlain(a.r2), TIP.r2) +
+      statCard("残差夏普", nf(a.resid_sharpe, 2), TIP.resid_sharpe);
+
+    var top5 = a.industry_corr_top5 || [];
+    var corrRows = top5.map(function (r) {
+      return "<tr>" +
+        '<td style="padding:3px 10px;">' + esc(r.industry_name) + "</td>" +
+        '<td style="padding:3px 10px;text-align:right;">' + nf(r.corr, 3) + "</td></tr>";
+    }).join("");
+    var corrTable = top5.length
+      ? '<table class="table" style="width:100%;border-collapse:collapse;font-size:12px;">' +
+        '<thead><tr style="color:#8b98a8;text-align:left;border-bottom:1px solid #2a3340;">' +
+        "<th style='padding:3px 10px;'>行业</th><th style='padding:3px 10px;text-align:right;'>相关系数</th></tr></thead>" +
+        "<tbody>" + corrRows + "</tbody></table>" +
+        (a.industry_mode === "board_fallback"
+          ? '<div style="font-size:11px;color:#8b98a8;margin-top:4px;">行业成分数据未就绪，按板块聚合</div>' : "")
+      : emptyHTML("无行业相关数据");
+
+    box.innerHTML =
+      '<div style="display:flex;gap:12px;flex-wrap:wrap;align-items:stretch;">' +
+        '<div style="flex:2 1 480px;display:flex;gap:10px;flex-wrap:wrap;">' + cards + "</div>" +
+        '<div class="card" style="flex:1 1 220px;padding:8px;">' +
+          '<h3 style="margin:2px 4px 6px;font-size:13px;">行业相关 top5' + tipHTML(TIP.ind_corr) + "</h3>" +
+          corrTable +
+        "</div>" +
+      "</div>" +
+      '<div style="font-size:11px;color:#8b98a8;margin-top:6px;">' +
+        "回归样本 " + esc(a.n_days || 0) + " 个交易日 · SMB/MOM为-ln市值/mom_20分5组多空模拟组合(前一日分组防未来) · " +
+        "残差夏普基于对冲三因子暴露后的主动收益(保留α)" +
+      "</div>";
   }
 
   // 净值 vs 基准 双线图 + 回撤面积副图（两个 grid 共享 dataZoom）

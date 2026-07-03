@@ -403,7 +403,15 @@ def api_factors():
 @app.post("/api/factors/reload")
 @guarded
 def api_factors_reload():
-    return {"count": qfactor.load_all_factors(reload=True)}
+    count = qfactor.load_all_factors(reload=True)
+    # reload会清空注册表，合成因子(data/composites/*.json)需要重新挂载
+    try:
+        from qsys import composite as qcomp
+        qcomp.load_composites()
+        count = len(qfactor.list_factors())
+    except Exception:
+        pass
+    return {"count": count}
 
 
 @app.get("/api/factors/{name}/snapshot")
