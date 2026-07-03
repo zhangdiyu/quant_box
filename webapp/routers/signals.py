@@ -3,6 +3,7 @@
 个股信号 + 择时回测 REST 路由（契约：ARCHITECTURE.md 第22/23节，由 server 自动加载）。
 
 - GET  /api/signals/{code}?lookback=250
+- GET  /api/wshf/{code}?lookback=500   王绍涵形态阶段报告（契约§46）
 - GET  /api/timing/strategies
 - POST /api/timing/backtest   body = run_timing_backtest 的函数参数
 
@@ -21,6 +22,7 @@ from fastapi.responses import JSONResponse
 
 from qsys import signals as qsignals
 from qsys import timing as qtiming
+from qsys import wshf as qwshf
 from webapp.jsonutil import clean_json
 
 router = APIRouter()
@@ -34,6 +36,16 @@ def _err(e, status=500):
 def api_signals(code: str, lookback: int = 250):
     try:
         return clean_json(qsignals.stock_signal_report(code, lookback=lookback))
+    except ValueError as e:
+        return _err(e, 400)
+    except Exception as e:
+        return _err(e)
+
+
+@router.get("/api/wshf/{code}")
+def api_wshf(code: str, lookback: int = 500):
+    try:
+        return clean_json(qwshf.stock_wshf_report(code, lookback=lookback))
     except ValueError as e:
         return _err(e, 400)
     except Exception as e:

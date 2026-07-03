@@ -11,11 +11,14 @@
 - near_resistance 现价距强压力(strength>=3)2%内-1
 - rsi_extreme  RSI14<30 +1 / >80 -1
 - flow_5d      5日资金流(mfv=amount*clv)为正+0.5 / 为负-0.5
+- wshf_stage   王绍涵形态（§45/46）：今日处于③首踩BBI或③后2日内+2.5；
+               今日=一阳穿多线pierce日+1.5；今日触发形态失效-2.0
 
-历史信号回放：全部规则向量化算成带符号贡献序列再求和（禁止逐日循环调指标）。
+历史信号回放：全部规则向量化算成带符号贡献序列再求和（禁止逐日循环调指标；
+wshf_stage 由 qsys.wshf 的单遍状态机产出事件旗标，属§46允许的时间轴单层循环）。
 近似说明：indicators.support_resistance 只给"最新一天"的支撑/压力位，
 因此 near_support / near_resistance 两条规则只对最新交易日生效，
-历史回放的 score 序列只由其余6条向量化规则构成（history_markers 采用该近似）。
+历史回放的 score 序列只由其余7条可回放规则构成（history_markers 采用该近似）。
 """
 
 import time
@@ -25,6 +28,7 @@ import pandas as pd
 
 from qsys import data
 from qsys import indicators as ind
+from qsys import wshf
 
 __all__ = ["stock_signal_report", "compute_score_series", "compute_rule_contributions"]
 
@@ -40,10 +44,13 @@ RULE_DEFS = [
     ("near_resistance", "临近强压力", 0.0, 1.0, "现价距强压力位(strength>=3)2%以内-1（仅最新日生效）"),
     ("rsi_extreme", "RSI超卖/超买", 1.0, 1.0, "RSI14<30超卖+1；RSI14>80超买-1"),
     ("flow_5d", "5日资金流向", 0.5, 0.5, "5日资金流(mfv=amount*clv)累计为正+0.5；为负-0.5"),
+    ("wshf_stage", "王绍涵形态阶段", 2.5, 2.0,
+     "首踩BBI(阶段③主升浪临界)或其后2日内+2.5；一阳穿多线当日+1.5；形态失效当日-2.0"),
 ]
 
-# 参与历史回放（可向量化）的6条规则 key
-_VECTOR_RULES = ("macd_cross", "kdj_cross", "bbi_cross", "breakout", "rsi_extreme", "flow_5d")
+# 参与历史回放（可向量化）的7条规则 key
+_VECTOR_RULES = ("macd_cross", "kdj_cross", "bbi_cross", "breakout",
+                 "rsi_extreme", "flow_5d", "wshf_stage")
 
 
 # ---------------------------------------------------------------------------
@@ -71,9 +78,10 @@ def _mfv(df):
 
 
 def compute_rule_contributions(df):
-    """6条可向量化规则的带符号贡献宽表 DataFrame(index=df.index, columns=rule key)。
+    """7条可回放规则的带符号贡献宽表 DataFrame(index=df.index, columns=rule key)。
 
-    每列值 = 当日该规则触发的带符号权重（未触发为0）。全程 pandas 向量化。
+    每列值 = 当日该规则触发的带符号权重（未触发为0）。全程 pandas 向量化
+    （wshf_stage 用 qsys.wshf 单遍状态机的事件旗标，见模块docstring）。
     """
     close, amount = df["close"], df["amount"]
 
@@ -100,17 +108,27 @@ def compute_rule_contributions(df):
     flow5 = _mfv(df).rolling(5, min_periods=5).sum()
     flow_c = (flow5 > 0).astype(float) * 0.5 - (flow5 < 0).astype(float) * 0.5
 
+    # 王绍涵形态阶段（§45/46）：③或③后2日+2.5、pierce日+1.5、失效日-2.0
+    try:
+        ef = wshf.event_flags(df)
+        wshf_c = (ef["touch_recent"].astype(float) * 2.5
+                  + ef["pierce"].astype(float) * 1.5
+                  - ef["invalid"].astype(float) * 2.0)
+    except Exception:  # 缺列/数据异常时该规则整体降级为0，不影响其余规则
+        wshf_c = pd.Series(0.0, index=df.index)
+
     return pd.DataFrame(
         {
             "macd_cross": macd_c, "kdj_cross": kdj_c, "bbi_cross": bbi_c,
             "breakout": brk_c, "rsi_extreme": rsi_c, "flow_5d": flow_c,
+            "wshf_stage": wshf_c,
         },
         index=df.index,
     )
 
 
 def compute_score_series(df):
-    """逐日综合信号分序列（6条向量化规则贡献之和）。供 timing.signal_score 策略复用。"""
+    """逐日综合信号分序列（7条可回放规则贡献之和）。供 timing.signal_score 策略复用。"""
     return compute_rule_contributions(df).sum(axis=1)
 
 
@@ -169,7 +187,7 @@ def stock_signal_report(code, lookback=250):
     last_close = float(df["close"].iloc[-1])
     as_of = str(df.index[-1].date())
 
-    # ---- 6条向量化规则：全历史算好再截窗口（历史回放禁止逐日循环调指标） ----
+    # ---- 7条可回放规则：全历史算好再截窗口（历史回放禁止逐日循环调指标） ----
     contrib = compute_rule_contributions(df)
     win = contrib.iloc[-lookback:]
     score6 = win.sum(axis=1)
@@ -237,7 +255,7 @@ def stock_signal_report(code, lookback=250):
     if stop is not None and target is not None and (entry - stop) > 0:
         rr = (target - entry) / (entry - stop)
 
-    # ---- 历史信号标记：|score6| >= 3（仅6条向量化规则，near_* 不参与，见docstring近似说明） ----
+    # ---- 历史信号标记：|score6| >= 3（仅7条可回放规则，near_* 不参与，见docstring近似说明） ----
     markers = []
     hit = score6[score6.abs() >= 3]
     closes = df["close"].iloc[-lookback:]

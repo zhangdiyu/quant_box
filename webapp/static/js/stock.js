@@ -17,6 +17,13 @@
   var SIG_SELL = "#35b47e";  // 信号卖出类（绿跌语义）
   var SIG_NEUTRAL = "#8b98a8"; // 中性
 
+  // v7 王绍涵形态（契约§45/46）：主图标记与卡片阶段badge配色
+  var WSHF_MARK = { washout: "#2fa8a8", pierce: "#d08a3f", bbi_touch: "#e8c46b" }; // 洗/穿/踩
+  var WSHF_TARGET = "#e8c46b";  // 回本位(2×低点) 金色虚线
+  var WSHF_FLOOR = "#8b98a8";   // 形态低点 灰色虚线
+  var WSHF_STAGE_COLOR = { 0: "#5a6675", 1: "#2fa8a8", 2: "#2fa8a8", 3: "#e8c46b", 4: "#e05555", 5: "#d08a3f" };
+  var WSHF_INVALID_COLOR = "#a55bd8"; // 失效 紫
+
   // §24 统一 TIP 文案（择时 stats 卡片 .q-tip 用，与 factor.js/portfolio.js 同一份）
   var TIP = {
     ic_mean: "因子值与次日收益的秩相关均值。|IC|>0.02可用，>0.04优秀，符号代表方向",
@@ -97,7 +104,17 @@
     timingChart: null, // 择时回测净值图实例
     strategies: null,  // /api/timing/strategies 缓存
     lastData: null,    // 最近一次加载的 {kline, analysis, trades, signal}（信号开关重绘用）
-    loadSeq: 0         // 加载序号，防止过期响应覆盖
+    loadSeq: 0,        // 加载序号，防止过期响应覆盖
+    // ---- v6 实时数据整合（契约第43节）----
+    liveStatus: null,     // GET /api/live/status 结果缓存 {available, reason}
+    liveKlineBusy: false, // 「⟳更新最新」请求进行中
+    fundSeq: 0,           // 基本面速览请求序号（loadSeq 同族守卫，换股/重渲染时递增作废旧响应）
+    fundFull: false,      // 基本面速览当前是否为「全部90项」视图
+    techSeq: 0,           // 官方技术指标请求序号（同上守卫）
+    techExpanded: false,  // 官方技术指标面板展开状态
+    techLoaded: false,    // 官方技术指标已发起过懒加载（换股时重置）
+    rtOn: false,          // 「实时模式」开关（每60秒自动 refresh+重绘）
+    rtTimer: null         // 实时模式 setInterval 句柄
   };
 
   function disposeCharts(keys) {
@@ -119,7 +136,7 @@
 
   // ---------- 主图 option 构建 ----------
 
-  function buildOption(kline, analysis, trades, signal) {
+  function buildOption(kline, analysis, trades, signal, wshfRep) {
     var dates = kline.dates || [];
     var ohlc = kline.ohlc || [];
     var inds = kline.indicators || {};
@@ -225,6 +242,41 @@
           label: {
             show: true, position: "inside", color: "#fff", fontSize: 9,
             formatter: (isBuy ? "B " : "S ") + n2(t.price)
+          }
+        });
+      });
+    }
+
+    // ---- v7 王绍涵形态标注（契约§46）：洗/穿/踩 圆点文字 + 回本位/形态低点虚线 ----
+    // circle+文字，与交易日志 pin、信号 B/S 箭头视觉区分；wshfRep 为 null 时静默跳过
+    if (wshfRep && wshfRep.markers && wshfRep.markers.length && dates.length) {
+      var wIdx = {};
+      dates.forEach(function (d, i) { wIdx[d] = i; });
+      wshfRep.markers.forEach(function (m) {
+        if (!m || m.price == null || wIdx[m.date] === undefined) return;
+        markPointData.push({
+          coord: [m.date, m.price],
+          symbol: "circle",
+          symbolSize: 16,
+          itemStyle: { color: WSHF_MARK[m.kind] || SIG_NEUTRAL, borderColor: "#0f1419", borderWidth: 1 },
+          label: {
+            show: true, position: "inside", fontSize: 10,
+            color: m.kind === "bbi_touch" ? "#1a2129" : "#fff",
+            formatter: m.label || ""
+          }
+        });
+      });
+    }
+    if (wshfRep && wshfRep.lines && wshfRep.lines.length) {
+      wshfRep.lines.forEach(function (l) {
+        if (!l || l.price == null) return;
+        var wc = l.kind === "target" ? WSHF_TARGET : WSHF_FLOOR;
+        markLineData.push({
+          yAxis: l.price, symbol: "none",
+          lineStyle: { color: wc, type: "dashed", width: l.kind === "target" ? 1.4 : 1 },
+          label: {
+            show: true, position: "insideEndBottom", color: wc, fontSize: 10,
+            formatter: n2(l.price) + " " + (l.label || "")
           }
         });
       });
@@ -412,6 +464,375 @@
       "<span>盈亏比 <b>" + (a.rr_ratio == null ? "-" : n2(a.rr_ratio, 2)) + "</b></span></div>");
     html.push('<div style="margin-top:6px;font-size:11px;color:#5a6675;">' + esc(sig.disclaimer || "") + "</div>");
     box.innerHTML = html.join("");
+  }
+
+  // ---------- v7 王绍涵形态卡片（契约§45/46） ----------
+  // 接口失败/无数据 → 整卡静默隐藏，不影响其余功能
+
+  function renderWshf(rep) {
+    var card = state.root.querySelector("#stk-wshf-card");
+    var box = state.root.querySelector("#stk-wshf");
+    if (!card || !box) return;
+    if (!rep || rep.stage === undefined) {
+      card.style.display = "none";
+      box.innerHTML = "";
+      return;
+    }
+    var ev = rep.events || {};
+    var invalid = !!ev.invalidated;
+    var bc = invalid ? WSHF_INVALID_COLOR : (WSHF_STAGE_COLOR[rep.stage] || "#5a6675");
+    var badgeTxt = invalid ? "形态失效" : (rep.stage_name || "无形态");
+    var badgeFg = (rep.stage === 3 && !invalid) ? "#1a2129" : "#fff"; // ③金底配深字高亮
+    var html = [];
+    html.push('<div style="display:flex;align-items:center;gap:8px;margin-bottom:6px;flex-wrap:wrap;">' +
+      '<span style="display:inline-block;padding:3px 10px;border-radius:4px;font-size:14px;font-weight:bold;color:' + badgeFg + ';background:' + bc + ';">' +
+      esc(badgeTxt) + "</span>" +
+      '<span style="color:#8b98a8;font-size:11px;">' + esc(rep.as_of || "") + "</span></div>");
+    html.push('<div style="font-size:12px;color:#8b98a8;margin-bottom:6px;">' + esc(rep.stage_desc || "") + "</div>");
+
+    // ③ BBI 校验证据（用户核对用）：回踩日BBI值 / 收盘价 / 回踩前连续站上BBI天数
+    if (ev.bbi_touch_date) {
+      html.push('<div style="font-size:12px;color:' + WSHF_TARGET + ';margin-bottom:6px;">' +
+        "回踩日 " + esc(ev.bbi_touch_date) + "：BBI <b>" + n2(ev.bbi_value_at_touch) +
+        "</b> / 收盘 <b>" + n2(ev.close_at_touch) + "</b>" +
+        (ev.days_above_bbi_before_touch != null ? "（回踩前连续站上BBI " + ev.days_above_bbi_before_touch + " 日）" : "") +
+        "</div>");
+    }
+
+    // 关键事件时间价格表
+    var evRow = function (tag, color, date, price) {
+      if (!date) return "";
+      return '<div style="display:flex;justify-content:space-between;gap:6px;padding:2px 0;border-bottom:1px solid #232c38;font-size:12px;">' +
+        '<span style="color:' + color + ';">' + esc(tag) + "</span>" +
+        '<span style="color:#8b98a8;">' + esc(date) + "</span>" +
+        '<span style="color:#d8dee6;">' + n2(price) + "</span></div>";
+    };
+    html.push(evRow("① 洗盘破位(低)", WSHF_MARK.washout, ev.washout_date, ev.washout_low));
+    html.push(evRow("② 一阳穿多线", WSHF_MARK.pierce, ev.pierce_date, ev.pierce_price));
+    html.push(evRow("③ 首踩BBI(收)", WSHF_MARK.bbi_touch, ev.bbi_touch_date, ev.close_at_touch));
+    if (ev.wave_high != null) html.push(evRow("阶段高点", "#d8dee6", "—", ev.wave_high));
+    if (invalid) html.push(evRow("失效日", WSHF_INVALID_COLOR, ev.invalid_date, null));
+
+    // 回本位与距回本位空间
+    if (rep.target_2x != null) {
+      var up = rep.upside_to_target;
+      var upHtml = up == null ? "-" :
+        '<b style="color:' + (up > 0 ? SIG_BUY : SIG_SELL) + ';">' + (up > 0 ? "+" : "") + (up * 100).toFixed(1) + "%</b>";
+      html.push('<div style="margin-top:6px;font-size:12px;color:#d8dee6;display:flex;flex-wrap:wrap;gap:4px 14px;">' +
+        '<span>回本位(2×低点) <b style="color:' + WSHF_TARGET + ';">' + n2(rep.target_2x) + "</b></span>" +
+        "<span>距回本位 " + upHtml + "</span></div>");
+    }
+
+    if (rep.advice_note) {
+      html.push('<div style="margin-top:6px;padding-top:6px;border-top:1px solid #232c38;font-size:11px;color:#8b98a8;">' + esc(rep.advice_note) + "</div>");
+    }
+    html.push('<div style="margin-top:4px;font-size:11px;color:#5a6675;">' + esc(rep.disclaimer || "") + "</div>");
+    card.style.display = "";
+    box.innerHTML = html.join("");
+  }
+
+  // ---------- v6 实时数据整合（契约第43节，接口结构见第41节） ----------
+  // 全部防御式：/api/live/* 返回 ok:false 或 404（live模块未部署）时显示占位/禁用，不影响主功能。
+
+  function fmtLiveVal(v) {
+    if (v == null || v === "") return "-";
+    if (typeof v === "number") {
+      if (!isFinite(v)) return "-";
+      if (Math.abs(v) >= 1e4) return cnum(v);
+      if (Number.isInteger(v)) return String(v);
+      return v.toFixed(Math.abs(v) < 1 ? 4 : 2);
+    }
+    return String(v);
+  }
+
+  function livePlaceholder(reason) {
+    return '<div title="' + esc(reason || "") + '" style="padding:18px 8px;text-align:center;color:#5a6675;font-size:12px;">实时通道不可用</div>';
+  }
+
+  // 换股时重置 基本面速览 / 官方技术指标 两块状态（递增序号作废在途请求）
+  function resetLivePanels() {
+    var root = state.root;
+    state.fundSeq++;
+    state.techSeq++;
+    state.fundFull = false;
+    state.techLoaded = false;
+    state.techExpanded = false;
+    if (!root) return;
+    var fd = root.querySelector("#stk-fund-date");
+    if (fd) fd.textContent = "";
+    var fb = root.querySelector("#stk-fund");
+    if (fb) fb.innerHTML = emptyHTML("请先选择标的");
+    var arrow = root.querySelector("#stk-tech-arrow");
+    if (arrow) arrow.textContent = "▸";
+    var asof = root.querySelector("#stk-tech-asof");
+    if (asof) asof.textContent = "";
+    var tb = root.querySelector("#stk-tech-body");
+    if (tb) { tb.style.display = "none"; tb.innerHTML = ""; }
+  }
+
+  // 「⟳更新最新」「实时模式」按钮可用性：GET /api/live/status，available 才启用，否则 disabled + title 原因
+  async function setupLiveStatus(root) {
+    var btn = root.querySelector("#stk-live-refresh");
+    var rtBtn = root.querySelector("#stk-rt-toggle");
+    if (!btn && !rtBtn) return;
+    var st = null;
+    try {
+      st = await Q.api("/live/status");
+    } catch (e) {
+      st = { available: false, reason: (e && e.message) || "实时通道不可用" };
+    }
+    if (!root.isConnected) return;
+    state.liveStatus = st;
+    if (st && st.available) {
+      if (btn) {
+        btn.disabled = state.liveKlineBusy;
+        btn.title = "从实时接口获取最新K线并合并入本地数据";
+      }
+      if (rtBtn) {
+        rtBtn.disabled = false;
+        rtBtn.title = "开启后立即刷新并每60秒自动从实时接口合并最新K线、重绘全部指标/信号";
+      }
+    } else {
+      var reason = "实时通道不可用：" + ((st && st.reason) || "live模块未部署");
+      if (btn) { btn.disabled = true; btn.title = reason; }
+      if (rtBtn) { rtBtn.disabled = true; rtBtn.title = reason; }
+    }
+  }
+
+  // 点击「⟳更新最新」：POST /api/live/kline/{code}/refresh → 成功 toast(已合并N行) 并重新加载K线
+  async function refreshLiveKline(root) {
+    if (!state.code) { Q.toast("请先选择标的", "info"); return; }
+    if (state.liveKlineBusy) return;
+    var btn = root.querySelector("#stk-live-refresh");
+    var code = state.code;
+    state.liveKlineBusy = true;
+    if (btn) { btn.disabled = true; btn.textContent = "更新中…"; }
+    var res = null, err = null;
+    try {
+      res = await Q.api("/live/kline/" + encodeURIComponent(code) + "/refresh", { method: "POST", body: { days: 30 } });
+    } catch (e) {
+      err = e;
+    }
+    state.liveKlineBusy = false;
+    if (!root.isConnected) return;
+    if (btn) {
+      btn.textContent = "⟳ 更新最新";
+      btn.disabled = !(state.liveStatus && state.liveStatus.available);
+    }
+    if (err) { Q.toast("实时更新失败：" + err.message, "warn"); return; }
+    if (!res || res.ok === false) {
+      Q.toast("实时更新失败：" + ((res && (res.reason || res.error)) || "未知原因"), "warn");
+      return;
+    }
+    Q.toast("已合并 " + (res.merged_rows != null ? res.merged_rows : 0) + " 行" +
+      (res.live_last ? "（最新 " + res.live_last + "）" : ""), "success");
+    if (state.code === code) loadStock(code); // 合并成功后重新加载当前K线视图
+  }
+
+  // ---- 实时模式（本地模式 vs 实时模式核心交互）----
+  // 开启：立即 refresh → 成功后走既有 loadStock 重绘路径（指标/信号自动基于合并后数据重算），
+  // 之后每60秒 rtTick 一次；切股/离开页面/标签页不可见 → 自动关闭并清 interval。
+
+  function rtStop() {
+    if (state.rtTimer) { clearInterval(state.rtTimer); state.rtTimer = null; }
+    state.rtOn = false;
+    var root = state.root;
+    if (!root) return;
+    var btn = root.querySelector("#stk-rt-toggle");
+    if (btn) { btn.textContent = "实时模式"; btn.style.color = ""; btn.style.borderColor = ""; }
+    var badge = root.querySelector("#stk-rt-badge");
+    if (badge) { badge.style.display = "none"; badge.textContent = ""; badge.title = ""; }
+  }
+
+  async function rtTick(root, isFirst) {
+    if (!state.rtOn) { rtStop(); return; }
+    // 守卫：根元素脱离文档 / 标签页不可见 / 无标的 → 关闭实时模式并清 interval
+    if (!root.isConnected || document.visibilityState !== "visible" || !state.code) { rtStop(); return; }
+    if (state.liveKlineBusy) return; // 防重入：上一次 refresh 未返回则跳过本轮
+    var code = state.code;
+    state.liveKlineBusy = true;
+    var res = null, err = null;
+    try {
+      res = await Q.api("/live/kline/" + encodeURIComponent(code) + "/refresh", { method: "POST", body: { days: 30 } });
+    } catch (e) {
+      err = e;
+    }
+    state.liveKlineBusy = false;
+    if (!state.rtOn) return;
+    if (!root.isConnected || state.code !== code) { rtStop(); return; }
+    var badge = root.querySelector("#stk-rt-badge");
+    if (err || !res || res.ok === false) {
+      var reason = err ? err.message : ((res && (res.reason || res.error)) || "未知原因");
+      if (isFirst) Q.toast("实时刷新失败：" + reason, "warn");
+      if (badge) { badge.style.display = ""; badge.textContent = "实时 · 更新失败"; badge.title = reason; }
+      return;
+    }
+    var ts = new Date().toTimeString().slice(0, 8);
+    if (badge) {
+      badge.style.display = "";
+      // rt_bar=true：当日K线为盘中快照合成、未收盘
+      badge.textContent = (res.rt_bar ? "实时(盘中) · " : "实时 · ") + ts + "已更新";
+      badge.title = res.merged_rows != null ? "本轮合并 " + res.merged_rows + " 行" : "";
+    }
+    loadStock(code); // 重新加载K线（既有渲染路径，指标/信号全部自动重算）
+  }
+
+  function rtToggle(root) {
+    if (state.rtOn) { rtStop(); return; }
+    if (!state.code) { Q.toast("请先选择标的", "info"); return; }
+    if (!(state.liveStatus && state.liveStatus.available)) return; // 按钮本应 disabled，双保险
+    state.rtOn = true;
+    var btn = root.querySelector("#stk-rt-toggle");
+    if (btn) { btn.textContent = "实时模式 ●"; btn.style.color = "#e8c46b"; btn.style.borderColor = "#e8c46b"; }
+    rtTick(root, true); // 立即刷新一次
+    state.rtTimer = setInterval(function () { rtTick(root, false); }, 60000);
+  }
+
+  // 基本面 categories → 扁平 [{cat,name,value,date}]，估值类优先（速览取前10用）
+  function flattenFundItems(categories) {
+    var items = [];
+    var cats = Object.keys(categories || {});
+    cats.sort(function (a, b) { return (a === "估值" ? 0 : 1) - (b === "估值" ? 0 : 1); });
+    cats.forEach(function (cat) {
+      var arr = categories[cat];
+      (Array.isArray(arr) ? arr : []).forEach(function (it) {
+        if (it && it.name != null) items.push({ cat: cat, name: it.name, value: it.value, date: it.date });
+      });
+    });
+    return items;
+  }
+
+  function fundRowsHTML(items) {
+    return (items || []).map(function (it) {
+      return '<div style="display:flex;justify-content:space-between;gap:8px;padding:2px 0;border-bottom:1px solid #232c38;font-size:12px;">' +
+        '<span style="color:#8b98a8;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="' + esc(it.name) + '">' + esc(it.name) + "</span>" +
+        '<span style="color:#d8dee6;white-space:nowrap;">' + esc(fmtLiveVal(it.value)) + "</span></div>";
+    }).join("");
+  }
+
+  /**
+   * 基本面速览：opts.full=false → GET /api/live/fundamental/{code}?category=估值（前10项小表）；
+   * opts.full=true → 无 category 全量请求，按 categories 分组折叠渲染；opts.force=true 绕过当日缓存。
+   * fundSeq + code 双守卫防过期响应；失败静默占位「实时通道不可用」。
+   */
+  async function loadFundamental(opts) {
+    opts = opts || {};
+    var root = state.root, code = state.code;
+    if (!root || !code) return;
+    var box = root.querySelector("#stk-fund");
+    var dateEl = root.querySelector("#stk-fund-date");
+    if (!box) return;
+    var fseq = ++state.fundSeq;
+    state.fundFull = !!opts.full;
+    box.innerHTML = loadingHTML(opts.full ? "加载全部90项…" : "基本面加载中…");
+    var qs = opts.full ? "" : "?category=" + encodeURIComponent("估值");
+    if (opts.force) qs += (qs ? "&" : "?") + "force=true";
+    var data = null, err = null;
+    try {
+      data = await Q.api("/live/fundamental/" + encodeURIComponent(code) + qs);
+    } catch (e) {
+      err = e;
+    }
+    if (fseq !== state.fundSeq || code !== state.code || !root.isConnected) return; // 过期响应丢弃
+    if (err || !data || data.ok === false || !data.categories) {
+      box.innerHTML = livePlaceholder(err ? err.message : ((data && (data.reason || data.error)) || "无数据"));
+      if (dateEl) dateEl.textContent = "";
+      return;
+    }
+    var items = flattenFundItems(data.categories);
+    if (!items.length) {
+      box.innerHTML = livePlaceholder("返回数据为空");
+      if (dateEl) dateEl.textContent = "";
+      return;
+    }
+    var html = [];
+    if (!opts.full) {
+      html.push(fundRowsHTML(items.slice(0, 10)));
+      html.push('<div style="margin-top:6px;text-align:right;"><button id="stk-fund-all" style="font-size:12px;padding:2px 8px;">全部90项</button></div>');
+    } else {
+      Object.keys(data.categories).forEach(function (cat) {
+        var arr = data.categories[cat];
+        if (!Array.isArray(arr)) arr = [];
+        html.push('<details style="margin:4px 0;"><summary style="cursor:pointer;font-size:12px;color:#e8c46b;">' +
+          esc(cat) + " (" + arr.length + ')</summary><div style="padding:4px 0 2px 8px;">' +
+          fundRowsHTML(arr) + "</div></details>");
+      });
+      html.push('<div style="margin-top:6px;text-align:right;"><button id="stk-fund-brief" style="font-size:12px;padding:2px 8px;">收起速览</button></div>');
+    }
+    box.innerHTML = html.join("");
+    var allBtn = box.querySelector("#stk-fund-all");
+    if (allBtn) allBtn.addEventListener("click", function () { loadFundamental({ full: true }); });
+    var briefBtn = box.querySelector("#stk-fund-brief");
+    if (briefBtn) briefBtn.addEventListener("click", function () { loadFundamental({ full: false }); });
+    if (dateEl) {
+      var d = data.as_of || data.date || data.cache_date || (items[0] && items[0].date) || "";
+      dateEl.textContent = d ? "数据 " + d : "";
+    }
+  }
+
+  function techCell(name, value) {
+    return '<div style="display:flex;justify-content:space-between;gap:6px;padding:2px 6px;border-bottom:1px solid #1b232e;font-size:12px;min-width:0;">' +
+      '<span style="color:#8b98a8;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="' + esc(name) + '">' + esc(name) + "</span>" +
+      '<span style="color:#d8dee6;white-space:nowrap;">' + esc(fmtLiveVal(value)) + "</span></div>";
+  }
+
+  // 指标值为对象（多子字段，如 MACD:{DIF,DEA,MACD}）时展开为 NAME.sub
+  function techCellsOf(name, value) {
+    if (value && typeof value === "object" && !Array.isArray(value)) {
+      return Object.keys(value).map(function (k) { return techCell(name + "." + k, value[k]); }).join("");
+    }
+    return techCell(name, value);
+  }
+
+  // 官方技术指标渲染：优先按返回的分组（categories/groups）渲染，否则平铺 indicators 网格
+  function renderTechnicalHTML(data) {
+    var gridOpen = '<div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(170px,1fr));gap:2px 14px;">';
+    var html = [];
+    var groups = data.categories || data.groups;
+    if (groups && typeof groups === "object" && !Array.isArray(groups)) {
+      Object.keys(groups).forEach(function (g) {
+        var v = groups[g], cells = "";
+        if (Array.isArray(v)) {
+          cells = v.map(function (it) {
+            return (it && it.name != null) ? techCellsOf(it.name, it.value) : "";
+          }).join("");
+        } else if (v && typeof v === "object") {
+          cells = Object.keys(v).map(function (k) { return techCellsOf(k, v[k]); }).join("");
+        }
+        html.push('<div style="margin:8px 0 4px;font-size:12px;color:#e8c46b;">' + esc(g) + "</div>");
+        html.push(gridOpen + cells + "</div>");
+      });
+      if (html.length) return html.join("");
+    }
+    var inds = data.indicators || {};
+    var keys = Object.keys(inds);
+    if (!keys.length) return emptyHTML("无指标数据");
+    return gridOpen + keys.map(function (k) { return techCellsOf(k, inds[k]); }).join("") + "</div>";
+  }
+
+  // 官方技术指标(56项)：懒加载，首次展开才 GET /api/live/technical/{code}；techSeq+code 守卫
+  async function loadTechnical(root) {
+    var body = root.querySelector("#stk-tech-body");
+    var asof = root.querySelector("#stk-tech-asof");
+    if (!body) return;
+    if (!state.code) { body.innerHTML = emptyHTML("请先选择标的"); return; }
+    var tseq = ++state.techSeq;
+    var code = state.code;
+    state.techLoaded = true;
+    body.innerHTML = loadingHTML("官方技术指标计算中…");
+    var data = null, err = null;
+    try {
+      data = await Q.api("/live/technical/" + encodeURIComponent(code));
+    } catch (e) {
+      err = e;
+    }
+    if (tseq !== state.techSeq || code !== state.code || !root.isConnected) return; // 过期响应丢弃
+    if (err || !data || data.ok === false) {
+      body.innerHTML = livePlaceholder(err ? err.message : ((data && (data.reason || data.error)) || "无数据"));
+      return;
+    }
+    if (asof) asof.textContent = data.as_of ? "as_of " + data.as_of : "";
+    body.innerHTML = renderTechnicalHTML(data);
   }
 
   // ---------- 右侧栏渲染 ----------
@@ -677,13 +1098,20 @@
     var chartBox = root.querySelector("#stk-chart");
     var titleEl = root.querySelector("#stk-title");
     disposeCharts(["mainChart", "vpChart"]); // 择时图与代码绑定，仅换标的时重置
-    if (codeChanged) resetTiming();
+    if (codeChanged) {
+      resetTiming();
+      rtStop();          // v6：切换股票自动关闭实时模式并清 interval
+      resetLivePanels(); // v6：换股重置 基本面速览 / 官方技术指标 状态
+      loadFundamental(); // v6：基本面速览自动加载（fire-and-forget，内部 fundSeq 守卫，失败静默占位）
+    }
     chartBox.innerHTML = loadingHTML("加载 " + code + " 行情…");
     titleEl.innerHTML = esc(code);
     var sigBox = root.querySelector("#stk-signal");
     if (sigBox) sigBox.innerHTML = loadingHTML("信号计算中…");
+    var wshfCard = root.querySelector("#stk-wshf-card"); // v7：加载期间先隐藏，响应到达再渲染
+    if (wshfCard) wshfCard.style.display = "none";
 
-    var kline = null, analysis = null, klineErr = null, trades = null, signal = null;
+    var kline = null, analysis = null, klineErr = null, trades = null, signal = null, wshfRep = null;
     // 交易日志买卖点（v2 第18节）：并行请求，失败静默忽略（不影响K线渲染）
     var tradesPromise = Q.api("/journal/trades?code=" + encodeURIComponent(code))
       .then(function (r) { return Array.isArray(r) ? r : null; })
@@ -691,6 +1119,10 @@
     // 今日信号（v3 第22节）：并行请求，失败静默降级（卡片显示"信号计算失败"）
     var signalPromise = Q.api("/signals/" + encodeURIComponent(code) + "?lookback=250")
       .then(function (r) { return (r && r.verdict !== undefined) ? r : null; })
+      .catch(function () { return null; });
+    // 王绍涵形态（v7 §46）：并行请求，失败/无数据 → 卡片静默隐藏
+    var wshfPromise = Q.api("/wshf/" + encodeURIComponent(code) + "?lookback=500")
+      .then(function (r) { return (r && r.stage !== undefined) ? r : null; })
       .catch(function () { return null; });
     try {
       kline = await Q.api("/kline/" + encodeURIComponent(code) +
@@ -708,6 +1140,7 @@
     }
     trades = await tradesPromise; // 已在上方并行发起，失败已兜底为 null
     signal = await signalPromise; // 失败已兜底为 null（信号卡片降级显示）
+    wshfRep = await wshfPromise;  // 失败已兜底为 null（王绍涵卡片静默隐藏）
     if (seq !== state.loadSeq || !root.isConnected) return; // 已被更新的请求取代
 
     if (klineErr) {
@@ -715,12 +1148,14 @@
       chartBox.innerHTML = emptyHTML("行情加载失败：" + klineErr.message);
       renderSide(null);
       renderSignal(signal);
+      renderWshf(wshfRep);
       return;
     }
     if (!kline || !kline.dates || !kline.dates.length) {
       chartBox.innerHTML = emptyHTML("该标的暂无K线数据（可能尚未拉取）");
       renderSide(analysis);
       renderSignal(signal);
+      renderWshf(wshfRep);
       return;
     }
 
@@ -736,10 +1171,11 @@
     titleEl.innerHTML = t;
 
     chartBox.innerHTML = "";
-    state.lastData = { kline: kline, analysis: analysis, trades: trades, signal: signal };
-    state.mainChart = Q.chart(chartBox, buildOption(kline, analysis, trades, signal));
+    state.lastData = { kline: kline, analysis: analysis, trades: trades, signal: signal, wshf: wshfRep };
+    state.mainChart = Q.chart(chartBox, buildOption(kline, analysis, trades, signal, wshfRep));
     renderSide(analysis);
     renderSignal(signal);
+    renderWshf(wshfRep);
   }
 
   // ---------- 搜索下拉 ----------
@@ -803,10 +1239,18 @@
 
   function mount(el, params) {
     params = params || {};
+    rtStop(); // v6：离开/重进页面时清掉上一实例的实时模式 interval
     state.root = el;
     state.code = null;
     state.loadSeq++;
     disposeCharts();
+    // v6：重挂载时重置实时数据面板状态（DOM 已重建，序号作废在途请求）
+    state.fundSeq++;
+    state.techSeq++;
+    state.fundFull = false;
+    state.techExpanded = false;
+    state.techLoaded = false;
+    state.liveKlineBusy = false;
 
     var indBoxes = IND_DEFS.map(function (d) {
       var checked = state.selected[d.key] ? "checked" : "";
@@ -823,6 +1267,7 @@
               'max-height:320px;overflow:auto;background:#1a2129;border:1px solid #2a3340;border-radius:4px;"></div>' +
           "</div>" +
           '<div id="stk-title" style="font-size:15px;"></div>' +
+          '<span id="stk-rt-badge" style="display:none;font-size:12px;color:#e8c46b;border:1px solid #3a4656;border-radius:3px;padding:1px 8px;white-space:nowrap;"></span>' +
           '<div style="display:flex;gap:10px;align-items:center;font-size:13px;">' +
             '<label style="cursor:pointer;"><input type="radio" name="stk-adjust" value="qfq" checked> 前复权</label>' +
             '<label style="cursor:pointer;"><input type="radio" name="stk-adjust" value="none"> 不复权</label>' +
@@ -830,11 +1275,23 @@
           '<div style="display:flex;gap:10px;flex-wrap:wrap;">' + indBoxes + "</div>" +
           '<label style="display:flex;align-items:center;gap:4px;font-size:13px;cursor:pointer;">' +
             '<input type="checkbox" id="stk-sig-toggle" ' + (state.showSignals ? "checked" : "") + "> 信号标记</label>" +
+          '<span style="display:flex;gap:6px;align-items:center;">' +
+            '<button id="stk-live-refresh" disabled title="检查实时通道状态…" style="font-size:12px;">⟳ 更新最新</button>' +
+            '<button id="stk-rt-toggle" disabled title="检查实时通道状态…" style="font-size:12px;">实时模式</button>' +
+          "</span>" +
         "</div>" +
         '<div style="display:flex;gap:12px;align-items:flex-start;flex-wrap:wrap;">' +
           '<div style="flex:1 1 620px;min-width:0;display:flex;flex-direction:column;gap:12px;">' +
             '<div class="card" style="padding:8px;">' +
               '<div id="stk-chart" style="height:640px;">' + emptyHTML("请在上方搜索并选择标的") + "</div>" +
+            "</div>" +
+            '<div class="card" style="padding:10px 12px;">' +
+              '<div id="stk-tech-head" style="display:flex;align-items:center;gap:8px;cursor:pointer;user-select:none;">' +
+                '<span id="stk-tech-arrow" style="font-size:12px;color:#8b98a8;">▸</span>' +
+                '<h3 style="margin:0;font-size:14px;">官方技术指标(56项)</h3>' +
+                '<span id="stk-tech-asof" style="font-size:11px;color:#5a6675;"></span>' +
+              "</div>" +
+              '<div id="stk-tech-body" style="display:none;margin-top:8px;"></div>' +
             "</div>" +
             '<div class="card" style="padding:10px 12px;">' +
               '<h3 style="margin:0 0 8px;font-size:14px;">个股择时回测</h3>' +
@@ -852,6 +1309,24 @@
           "</div>" +
           '<div style="width:300px;flex:0 0 300px;display:flex;flex-direction:column;gap:12px;">' +
             '<div class="card" style="padding:10px 12px;"><h3 style="margin:0 0 6px;font-size:14px;">今日信号</h3><div id="stk-signal">' + emptyHTML("请先选择标的") + "</div></div>" +
+            '<div class="card" id="stk-wshf-card" style="padding:10px 12px;display:none;"><h3 style="margin:0 0 6px;font-size:14px;">王绍涵形态</h3><div id="stk-wshf"></div></div>' +
+            '<div class="card" style="padding:10px 12px;">' +
+              '<div style="display:flex;align-items:center;justify-content:space-between;gap:6px;margin-bottom:6px;">' +
+                '<h3 style="margin:0;font-size:14px;">AI战法顾问</h3>' +
+                '<button id="stk-ai-btn" class="btn-primary" style="font-size:12px;padding:3px 10px;">指点买卖点</button>' +
+              "</div>" +
+              '<div id="stk-ai" style="font-size:12px;line-height:1.7;">' + emptyHTML("点击按钮，大模型将按王绍涵战法分析当前个股") + "</div>" +
+            "</div>" +
+            '<div class="card" style="padding:10px 12px;">' +
+              '<div style="display:flex;align-items:center;justify-content:space-between;gap:6px;margin-bottom:6px;">' +
+                '<h3 style="margin:0;font-size:14px;">基本面速览</h3>' +
+                '<span style="display:flex;align-items:center;gap:6px;">' +
+                  '<span id="stk-fund-date" style="font-size:11px;color:#5a6675;"></span>' +
+                  '<button id="stk-fund-refresh" title="强制刷新（force=true，绕过当日缓存）" style="font-size:12px;padding:2px 8px;">刷新</button>' +
+                "</span>" +
+              "</div>" +
+              '<div id="stk-fund">' + emptyHTML("请先选择标的") + "</div>" +
+            "</div>" +
             '<div class="card" style="padding:10px 12px;"><h3 style="margin:0 0 6px;font-size:14px;">支撑 / 压力</h3><div id="stk-levels">' + emptyHTML("") + "</div></div>" +
             '<div class="card" style="padding:10px 12px;"><h3 style="margin:0 0 6px;font-size:14px;">缺口</h3><div id="stk-gaps">' + emptyHTML("") + "</div></div>" +
             '<div class="card" style="padding:10px 12px;"><h3 style="margin:0 0 6px;font-size:14px;">量价密集区</h3><div id="stk-vp" style="height:230px;">' + emptyHTML("") + "</div></div>" +
@@ -864,13 +1339,61 @@
     bindResize(el);
     setupTiming(el); // 异步加载策略列表并渲染动态参数表单（失败静默降级）
 
+    // ---- v6：实时数据整合 事件绑定 ----
+    setupLiveStatus(el); // 异步探测实时通道 →「⟳更新最新」「实时模式」按钮可用性
+    el.querySelector("#stk-live-refresh").addEventListener("click", function () { refreshLiveKline(el); });
+    el.querySelector("#stk-rt-toggle").addEventListener("click", function () { rtToggle(el); });
+    el.querySelector("#stk-fund-refresh").addEventListener("click", function () {
+      if (!state.code) { Q.toast("请先选择标的", "info"); return; }
+      loadFundamental({ full: state.fundFull, force: true });
+    });
+    el.querySelector("#stk-tech-head").addEventListener("click", function () {
+      state.techExpanded = !state.techExpanded;
+      el.querySelector("#stk-tech-arrow").textContent = state.techExpanded ? "▾" : "▸";
+      var body = el.querySelector("#stk-tech-body");
+      body.style.display = state.techExpanded ? "" : "none";
+      if (state.techExpanded && !state.techLoaded) loadTechnical(el); // 懒加载：首次展开才请求
+    });
+
+    // AI战法顾问（v8 §49）：打包个股快照发给大模型，按王绍涵战法指点买卖点位
+    var aiBtn = el.querySelector("#stk-ai-btn");
+    aiBtn.addEventListener("click", async function () {
+      if (!state.code) { Q.toast("请先选择标的", "info"); return; }
+      var box = el.querySelector("#stk-ai");
+      var code = state.code;
+      aiBtn.disabled = true;
+      aiBtn.textContent = "分析中…";
+      box.innerHTML = loadingHTML("调用大模型分析中，约10-30秒");
+      try {
+        var r = await Q.api("/ai/advise", { method: "POST", body: { type: "stock", code: code } });
+        if (!el.isConnected || state.code !== code) return; // 已切换标的
+        if (r && r.ok && r.text) {
+          box.innerHTML = '<div style="white-space:pre-wrap;word-break:break-word;">' + esc(r.text) + "</div>" +
+            '<div class="dim" style="font-size:11px;margin-top:6px;">' +
+            esc(r.model || "") + (r.usage && r.usage.completion ? " · " + r.usage.completion + " tokens" : "") + "</div>";
+        } else {
+          box.innerHTML = emptyHTML((r && r.reason) || "分析失败");
+          if (r && r.reason && r.reason.indexOf("配置") >= 0) {
+            box.innerHTML += '<div style="text-align:center;margin-top:4px;"><a href="#/data" style="font-size:12px;">前往数据管理页配置API Key</a></div>';
+          }
+        }
+      } catch (e) {
+        if (el.isConnected && state.code === code) {
+          box.innerHTML = emptyHTML("请求失败: " + ((e && e.message) || e));
+        }
+      } finally {
+        aiBtn.disabled = false;
+        aiBtn.textContent = "指点买卖点";
+      }
+    });
+
     // 信号B/S标记开关：用缓存数据就地重绘主图，不重新请求
     var sigToggle = el.querySelector("#stk-sig-toggle");
     sigToggle.addEventListener("change", function () {
       state.showSignals = sigToggle.checked;
       if (state.mainChart && state.lastData) {
         var d = state.lastData;
-        state.mainChart.setOption(buildOption(d.kline, d.analysis, d.trades, d.signal), true);
+        state.mainChart.setOption(buildOption(d.kline, d.analysis, d.trades, d.signal, d.wshf), true);
       }
     });
 

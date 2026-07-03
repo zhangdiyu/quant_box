@@ -1,0 +1,27 @@
+{
+  "factor": "mom_20",
+  "created_at": "20260703_203055",
+  "summary": {
+    "start": "2024-01-02",
+    "end": "2026-07-03",
+    "n_dates": 604,
+    "n_codes": 5858,
+    "quantiles": 5,
+    "benchmark": "000300.SH",
+    "ic_mean": -0.037493497272694236,
+    "ic_ir": -0.2209775068593265,
+    "regression_t": 8.796793727113172,
+    "regression_t_sig_ratio": 0.8275290215588723,
+    "regression_annual_return": -0.018658978325178488,
+    "regression_sharpe": -0.4443788860123994,
+    "strat_top_annual_return": 0.04989323340516005,
+    "crowding_level": "normal",
+    "crowding_latest": 0.0,
+    "analyses": {
+      "ic": "ok",
+      "regression": "ok",
+      "stratification": "ok",
+      "crowding": "ok"
+    }
+  }
+}

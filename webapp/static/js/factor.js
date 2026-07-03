@@ -288,6 +288,64 @@
     }
   }
 
+  // ---------- 官方检验报告（v6契约§42：AmazingData官方框架，含拥挤度） ----------
+
+  async function runOfficialReport() {
+    if (!state.selectedFactor) {
+      Q.toast("请先在左侧选择一个因子", "error");
+      return;
+    }
+    var root = state.root;
+    var btn = root.querySelector("#fx-official");
+    if (btn.disabled) return;
+    var val = function (id) { return root.querySelector(id).value.trim(); };
+    var payload = {
+      factor: state.selectedFactor,
+      start: val("#fx-start") || null,
+      end: val("#fx-end") || null,
+      quantiles: parseInt(val("#fx-quantiles"), 10) || 5
+    };
+    btn.disabled = true;
+    var old = btn.textContent;
+    btn.textContent = "官方报告生成中…";
+    Q.toast("官方检验报告生成中（预处理+IC/回归/分层/拥挤度全流程），约1-2分钟，请耐心等待…", "info");
+    try {
+      var res = await Q.api("/official/report", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload)
+      });
+      if (res && res.ok && res.report_url) {
+        Q.toast("官方报告已生成：" + payload.factor, "success");
+        window.open(res.report_url, "_blank");
+        refreshOfficialReports();
+      } else {
+        Q.toast("官方报告未生成：" + ((res && res.reason) || "未知原因"), "error");
+      }
+    } catch (e) {
+      Q.toast("官方报告生成失败：" + e.message, "error");
+    } finally {
+      btn.disabled = false;
+      btn.textContent = old;
+    }
+  }
+
+  async function refreshOfficialReports() {
+    var sel = state.root && state.root.querySelector("#fx-official-hist");
+    if (!sel) return;
+    try {
+      var res = await Q.api("/official/reports");
+      var reports = (res && res.reports) || [];
+      var opts = ['<option value="">— 官方历史报告 —</option>'];
+      reports.forEach(function (r) {
+        var label = (r.factor || r.file) + "  " + (r.created_at || "") +
+          (r.ic_mean != null ? "  IC=" + nf(r.ic_mean, 3) : "");
+        opts.push('<option value="' + esc(r.url) + '">' + esc(label) + "</option>");
+      });
+      sel.innerHTML = opts.join("");
+    } catch (e) { /* 官方报告模块可选，静默降级 */ }
+  }
+
   // ---------- 参数敏感性 ----------
 
   var SENS_HORIZONS = [1, 5, 10, 20];
@@ -645,7 +703,9 @@
             '<label style="font-size:12px;color:#8b98a8;padding:6px 0;white-space:nowrap;"><input type="checkbox" id="fx-neu-size" style="vertical-align:-2px;"> 市值中性</label>' +
             '<button class="btn" id="fx-run" style="padding:6px 18px;">运行回测</button>' +
             '<button class="btn" id="fx-sens" title="对 持有期×分层数 各组合完整回测一遍，较慢">参数敏感性</button>' +
+            '<button class="btn" id="fx-official" title="银河官方AmazingData框架检验：预处理+IC/回归/分层/拥挤度，生成HTML报告，约1-2分钟">官方检验报告</button>' +
             '<label style="font-size:12px;color:#8b98a8;">历史结果<br><select id="fx-hist" style="max-width:320px;"><option value="">— 历史结果 —</option></select></label>' +
+            '<label style="font-size:12px;color:#8b98a8;">官方报告<br><select id="fx-official-hist" style="max-width:240px;"><option value="">— 官方历史报告 —</option></select></label>' +
           "</div>" +
           '<div id="fx-result">' + emptyHTML("选择因子并运行回测，或从历史结果中选择") + "</div>" +
           '<div class="card" id="fx-sens-card" style="padding:10px 14px;margin-top:12px;display:none;">' +
@@ -668,13 +728,18 @@
     el.querySelector("#fx-reload").addEventListener("click", function () { reloadFactors(el.querySelector("#fx-reload")); });
     el.querySelector("#fx-run").addEventListener("click", runBacktest);
     el.querySelector("#fx-sens").addEventListener("click", runSensitivity);
+    el.querySelector("#fx-official").addEventListener("click", runOfficialReport);
     el.querySelector("#fx-snap-btn").addEventListener("click", loadSnapshot);
     el.querySelector("#fx-hist").addEventListener("change", function (ev) {
       if (ev.target.value) loadHistoryResult(ev.target.value);
     });
+    el.querySelector("#fx-official-hist").addEventListener("change", function (ev) {
+      if (ev.target.value) { window.open(ev.target.value, "_blank"); ev.target.value = ""; }
+    });
 
     loadFactors();
     refreshHistory(params.result || null);
+    refreshOfficialReports();
 
     // URL 参数 result=<id> 直接加载历史结果
     if (params.result) loadHistoryResult(params.result);

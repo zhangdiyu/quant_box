@@ -126,8 +126,110 @@
       '<h2>每日复盘</h2>' +
       '<span class="dim">截至 ' + esc(d.as_of || '-') + '</span>' +
       badge +
+      '<button class="btn" id="rv-ai-btn" style="font-size:12px;padding:3px 12px">' +
+      'AI战法点评</button>' +
       '<span class="dim" style="font-size:12px">带 ≈ 的指标为板别涨幅阈值近似口径</span>' +
       '</div>' + evHtml;
+  }
+
+  /* ------------------------------------------------------
+     AI战法点评（POST /api/ai/advise {type:"review"}）
+     结果渲染在页顶可折叠卡片，带关闭按钮与 prompt 查看链接
+     ------------------------------------------------------ */
+  function renderAiCard(slot, r) {
+    var meta = esc(r.model || '');
+    if (r.usage && r.usage.completion_tokens != null) {
+      meta += ' · ' + esc(r.usage.completion_tokens) + ' tokens';
+    }
+    slot.innerHTML =
+      '<div class="card"><details open>' +
+      '<summary style="cursor:pointer;font-weight:bold;font-size:14px">AI战法点评 ' +
+      '<span class="dim" style="font-weight:normal;font-size:12px">' + meta + '</span>' +
+      '<span style="float:right">' +
+      '<a id="rv-ai-prompts" class="dim" style="font-size:12px;cursor:pointer;' +
+      'margin-right:14px;text-decoration:underline">查看战法prompt</a>' +
+      '<a id="rv-ai-close" class="dim" style="font-size:12px;cursor:pointer;' +
+      'text-decoration:underline">关闭</a></span></summary>' +
+      '<div style="white-space:pre-wrap;line-height:1.75;font-size:13px;' +
+      'padding:10px 2px 4px">' + esc(r.text || '') + '</div>' +
+      '<div id="rv-ai-prompts-box" class="dim" style="display:none;white-space:pre-wrap;' +
+      'font-size:12px;line-height:1.6;border-top:1px dashed var(--border,#1e2937);' +
+      'margin-top:8px;padding-top:8px"></div>' +
+      '</details></div>';
+
+    var closeBtn = slot.querySelector('#rv-ai-close');
+    if (closeBtn) {
+      closeBtn.addEventListener('click', function (ev) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        slot.innerHTML = '';
+      });
+    }
+    var promptLink = slot.querySelector('#rv-ai-prompts');
+    if (promptLink) {
+      promptLink.addEventListener('click', async function (ev) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        var box = slot.querySelector('#rv-ai-prompts-box');
+        if (!box) return;
+        if (box.style.display !== 'none') {
+          box.style.display = 'none';
+          return;
+        }
+        box.style.display = 'block';
+        if (!box.textContent) {
+          box.textContent = '加载 prompt…';
+          try {
+            var p = await Q.api('/ai/prompts');
+            box.textContent = '── 战法系统提示词 ──\n' + (p.strategy_prompt || '') +
+              '\n\n── 输出指导提示词 ──\n' + (p.advisor_instructions || '');
+          } catch (e) {
+            box.textContent = 'prompt 加载失败: ' + ((e && e.message) || e);
+          }
+        }
+      });
+    }
+  }
+
+  function bindAiButton(root, d) {
+    var btn = root.querySelector('#rv-ai-btn');
+    var slot = root.querySelector('#rv-ai-slot');
+    if (!btn || !slot) return;
+    btn.addEventListener('click', async function (ev) {
+      ev.stopPropagation();
+      btn.disabled = true;
+      btn.textContent = 'AI分析中…';
+      slot.innerHTML = '<div class="card"><div class="loading"><div class="spinner">' +
+        '</div><span>调用大模型分析中，约10-30秒…</span></div></div>';
+      var r = null, err = null;
+      try {
+        r = await Q.api('/ai/advise', { body: { type: 'review', date: d.as_of || null } });
+      } catch (e) {
+        err = (e && e.message) ? e.message : String(e);
+      }
+      if (!root.isConnected) return;
+      btn.disabled = false;
+      btn.textContent = 'AI战法点评';
+      if (err) {
+        slot.innerHTML = '';
+        Q.toast('AI点评失败: ' + err, 'error');
+        return;
+      }
+      if (!r || !r.ok) {
+        var reason = (r && r.reason) ? String(r.reason) : '未知错误';
+        if (/未配置/.test(reason)) {
+          Q.toast(reason, 'warn');
+          slot.innerHTML = '<div class="card"><span class="dim">' + esc(reason) +
+            '　</span><a href="#/data" style="font-size:13px">前往数据管理页配置 →</a></div>';
+        } else {
+          Q.toast('AI点评失败: ' + reason, 'error');
+          slot.innerHTML = '<div class="card"><span class="up">AI点评失败: ' +
+            esc(reason) + '</span></div>';
+        }
+        return;
+      }
+      renderAiCard(slot, r);
+    });
   }
 
   /* ------------------------------------------------------
@@ -527,6 +629,7 @@
     d = d || {};
     root.innerHTML =
       safeSection(function () { return sectionHead(d); }, '顶栏') +
+      '<div id="rv-ai-slot"></div>' +
       safeSection(function () { return sectionMoneyCards(d); }, '赚钱效应') +
       safeSection(function () { return sectionTemperature(d); }, '大盘温度') +
       safeSection(function () { return sectionMainLines(d); }, '主线板块') +
@@ -537,6 +640,9 @@
     // 图表（各自独立降级）
     try { drawTemperatureChart(root, d); } catch (e) { /* 单图失败不影响页面 */ }
     try { drawMarginChart(root, d); } catch (e) { /* 单图失败不影响页面 */ }
+
+    // AI战法点评按钮（失败仅提示，不影响页面）
+    try { bindAiButton(root, d); } catch (e) { /* 忽略 */ }
 
     // 行/卡片点击 → 个股页（事件委托，覆盖全部区块）
     root.addEventListener('click', function (ev) {

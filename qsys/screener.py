@@ -16,6 +16,8 @@ data/screener/{date}.json，缓存命中直接返回（force=True 强制重算�
 - oversold_bounce 超跌反弹：昨日RSI14<30 且 今日阳线 且 成交额>1.5倍20日均额
 - limit_up        今日涨停(近似)：涨幅达板别近似阈值 且 收盘=最高
 - broken_limit    炸板(近似)：盘中触及涨停阈值但收盘未封住
+- wshf_pierce     王绍涵·一阳穿多线：洗盘确认后40日内放量阳线收上全部MA5/10/20/30/60
+- wshf_bbi_touch  王绍涵·首踩BBI：穿线站稳后首次回踩BBI未跌穿（主升浪临界，§45/46）
 
 涨跌停阈值按代码前缀分板别：60/00→0.10、30/68→0.20、8/4开头→0.30
 （近似触发线分别取 9.8% / 19.8% / 29%）。
@@ -30,6 +32,7 @@ import numpy as np
 import pandas as pd
 
 from qsys import data
+from qsys import wshf as qwshf
 
 # 缓存目录（模块自行 mkdir）
 CACHE_DIR = data.DATA_ROOT / "screener"
@@ -51,6 +54,8 @@ _SIGNAL_META = {
     "oversold_bounce": ("超跌反弹", "昨日RSI14<30且今日放量收阳(量>1.5倍20日均额)"),
     "limit_up": ("今日涨停(近似)", "涨幅达板别阈值且收盘=最高价(按日线近似判定)"),
     "broken_limit": ("炸板(近似)", "盘中最高触及涨停阈值但收盘未封住(按日线近似判定)"),
+    "wshf_pierce": ("王绍涵·一阳穿多线", "放量洗盘确认后40日内，今日阳线放量收上全部MA5/10/20/30/60（形态确立）"),
+    "wshf_bbi_touch": ("王绍涵·首踩BBI", "穿线后连续5日站上BBI，今日首次回踩BBI未跌穿（主升浪临界买点）"),
 }
 
 
@@ -358,6 +363,35 @@ def _compute(panel, ts):
                  for c in bl_mask.index[bl_mask.fillna(False)]}
     _put("limit_up", lu_mask, lu_extras)
     _put("broken_limit", bl_mask, bl_extras)
+
+    # --- 9/10. 王绍涵形态两信号（§46）：复用 wshf.wide_events 全市场事件矩阵 ---
+    # 事件状态机需要全历史（洗盘→穿线跨度可达数月），不受 _TAIL 截窗限制；
+    # wide_events 按 panel 起止缓存，本函数多次调用/与因子共享同一次计算。
+    ev = qwshf.wide_events(panel)
+    ev_dates = ev["stage"].index
+    wo_idx_row = ev["woidx"].loc[ts]
+    wo_low_row = ev["wolow"].loc[ts]
+
+    def _wshf_extras(mask):
+        extras = {}
+        for c in mask.index[mask.fillna(False).astype(bool)]:
+            wi = int(wo_idx_row.get(c, -1))
+            wl = wo_low_row.get(c)
+            f = f_last.get(c)
+            wl_disp = None
+            if wl is not None and np.isfinite(wl) and f is not None and np.isfinite(f) and f > 0:
+                wl_disp = float(wl) / float(f)  # 后复权低点换算回现价口径
+            extras[c] = {
+                "washout_date": str(ev_dates[wi].date()) if wi >= 0 else None,
+                "washout_low": _jf(wl_disp, 3),
+                "target_2x": _jf(wl_disp * 2.0, 3) if wl_disp else None,
+            }
+        return extras
+
+    wp_mask = ev["pierce"].loc[ts]
+    wt_mask = ev["touch"].loc[ts]
+    _put("wshf_pierce", wp_mask, _wshf_extras(wp_mask))
+    _put("wshf_bbi_touch", wt_mask, _wshf_extras(wt_mask))
 
     return {"as_of": str(ts.date()), "signals": signals, "counts": counts}
 

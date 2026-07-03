@@ -893,3 +893,235 @@ leader.js（Q.pages.leader={title:"龙头掘金",mount}，index.html已由主会
 - 涨停/板别阈值、mfv资金流等口径与既有模块一致（主板10创业科创20北交30，触发线9.8/19.8/29）
 - 数据可能缺失的依赖（lhb/margin/industry/shares）全部优雅降级为null并在前端显示占位
 - 日期先str()再to_datetime；解释器与TestClient验证约定同前
+
+---
+
+# v6 扩展契约（混合数据层：本地大数据 + API实时小查询 + 银河官方分析框架）
+
+## 40. 设计原则（修订§0的一条禁令）
+
+- 大规模计算（全市场回测/panel/扫描）一律走本地 parquet（不变）
+- **小查询**（单票K线补最新、单票基本面90指标、单票技术56指标）走 AmazingData API 实时获取
+- API调用安全模型（实测教训）：tgw非线程安全+同账号并发登录互踢 →
+  ①服务进程**永不**直接 ad.login；所有API查询封装成**子进程**执行（scripts/live_query.py），
+  子进程用完即退；②服务端用全局 threading.Lock 串行化所有子进程调用（同时最多1个）；
+  ③检测到 pull/update/pipeline 脚本在运行时拒绝实时查询（返回degraded提示），防互踢
+- §0 修订例外：`AmazingData.factor_analysis` 子包是**纯本地计算**（吃DataFrame不联网不登录），
+  qsys 内允许 import（延迟import+容错）；AmazingData 其余部分仍禁止在服务进程内使用
+
+## 41. 实时查询网关（qsys/live.py + scripts/live_query.py + webapp/routers/live.py）
+
+scripts/live_query.py —— 自包含CLI（自己 ad.login，环境变量AD_*），**stdout只输出一行JSON**
+（日志/SDK噪音全部走stderr或屏蔽），模式：
+- `--mode kline --code 600519.SH --days 30`：query_kline 近N日 → {"ok":true,"mode":"kline","code":..,
+  "rows":[{date,open,high,low,close,volume,amount}...]}
+- `--mode fundamental --code X [--category 估值|盈利能力|...]`：产出90基本面指标。
+  实现方式：先 Read C:/Users/Admin/.claude/skills/ad_fundamental_analysis/scripts/run_fundamental_analysis.py，
+  优先以模块方式复用其计算函数（sys.path注入后import），拿到结构化结果转JSON：
+  {"ok":true,"mode":"fundamental","code":..,"categories":{类别名:[{name,value,date?}...]}}；
+  无法模块化复用时降级为subprocess跑原脚本+解析其文本输出（尽力结构化，兜底raw字段）
+- `--mode technical --code X [--days 250]`：同法复用
+  C:/Users/Admin/.claude/skills/ad_technical_analysis/scripts/run_technical_analysis.py 的56指标
+  → {"ok":true,"mode":"technical","code":..,"indicators":{指标名:最新值或{子字段:值}},"as_of":...}
+- 失败输出 {"ok":false,"error":"..."}，退出码0（由调用方看ok字段）；--timeout自我保护
+
+qsys/live.py：
+```python
+def live_available() -> dict   # {"available":bool,"reason":str}
+    # env AD_*齐全 且 无 pull_full/update_daily/pull_industry/pull_flow_extras/
+    # daily_pipeline/live_query 进程在跑（wmic检测复用server模式）
+def run_live(mode, code, **kw) -> dict
+    # 全局Lock串行 → subprocess跑live_query.py(完整python路径, cwd=项目根, 继承env,
+    # timeout=120s) → 解析stdout最后一行JSON；异常/超时返回{"ok":false,...}
+def live_kline_merge(code, days=30) -> dict
+    # run_live("kline")成功后：与本地 load_kline 尾部按日期合并去重（内存合并用于响应），
+    # 并upsert写回 data/kline/{code}.parquet（threading.Lock内做，防与他处冲突），
+    # 返回 {"ok","merged_rows":N,"local_last":"...","live_last":"..."}
+带磁盘缓存：fundamental/technical 结果按 (mode,code,交易日) 缓存 data/live_cache/{mode}_{code}_{date}.json，
+当日命中直接返回（force=true绕过）；kline不缓存。
+```
+webapp/routers/live.py：
+- GET /api/live/status → live_available() + 最近一次调用信息
+- POST /api/live/kline/{code}/refresh body{"days":30} → live_kline_merge（成功后调用方重新拉K线接口即可看到新数据）
+- GET /api/live/fundamental/{code}?category=&force=false
+- GET /api/live/technical/{code}?force=false
+全部：live不可用→200 {"ok":false,"reason":...}（前端友好降级，不用500）；clean_json出口。
+
+## 42. 银河官方因子检验（qsys/official_factor.py + webapp/routers/official.py + EDIT webapp/static/js/factor.js —— factor.js本模块独占）
+
+qsys/official_factor.py（进程内直接用 AmazingData.factor_analysis，延迟import+ImportError时
+函数返回{"ok":false,"reason":"AmazingData未安装"}）：
+```python
+def run_official_report(factor_name, start=None, end=None, quantiles=5) -> dict
+    # ①compute_factor拿本地因子宽表 + panel.close_adj收盘宽表（列取共同代码，区间过滤）
+    # ②FactorPreProcessing: MAD去极值+ZSCORE标准化+中位数填NaN（跟skill文档示例参数）
+    # ③IcAnalysis(spearmanr, ic_decay=20) / StratificationAnalysis(分层) /
+    #   RegressionAnalysis(回归法) / FactorCrowdingAnalysis(拥挤度)——各自try/except独立降级
+    # ④用框架自带的可视化/报告能力生成HTML（先探索AmazingData.factor_analysis有哪些
+    #   report/plot方法——用dir()和源码.pyc旁的接口探测，skill的references或scripts目录
+    #   C:/Users/Admin/.claude/skills/ad_factor_analysis/ 下有示例代码可参考）；
+    #   若框架无一键HTML，则把各分析对象的结果DataFrame/Series提出来，自己拼一个
+    #   自包含HTML（内嵌ECharts或纯表格）写到 webapp/static/reports/{factor}_{ts}.html
+    # 返回 {"ok":true,"factor","report_url":"/static/reports/xxx.html",
+    #        "summary":{"ic_mean","ic_ir","crowding_latest"(有则),"regression_t"(有则)}}
+def list_reports() -> list  # 扫描reports目录
+```
+routers/official.py：POST /api/official/report body{factor,start,end}（Lock防并发，可能较慢）、
+GET /api/official/reports。
+factor.js 修改（最小侵入）：因子选中信息条旁加「官方检验报告」按钮→POST（loading提示可能1-2分钟）
+→成功后 window.open(report_url) 并 toast；「历史报告」小下拉（GET reports）。
+
+## 43. 个股页实时数据整合（EDIT webapp/static/js/stock.js —— 本模块独占）
+
+三处改动（全部防御式：/api/live/* 返回ok:false或404时显示占位/隐藏，不影响主功能）：
+1. K线工具栏加「⟳更新最新」按钮：POST /api/live/kline/{code}/refresh → 成功toast(合并N行) →
+   重新加载当前K线视图；live status不可用时按钮title显示原因并禁用
+2. 右侧栏（今日信号卡下方）加「基本面速览」卡片：GET /api/live/fundamental/{code}?category=估值
+   加载中显示spinner；渲染核心指标（PE/PB/PS/股息率/ROE等取返回里能识别的前10个，
+   name-value两列小表）；「查看全部90项」展开按钮→无category全量请求→按类别折叠渲染；
+   卡片头有刷新(force)按钮和数据时间
+3. 指标区加「官方技术指标(56项)」折叠面板：GET /api/live/technical/{code}→按7大类分组渲染
+   name-value网格；默认收起，点击才请求（懒加载）
+注意stock.js已900+行（信号/择时/日志标注都在里面），用Edit精准插入，别破坏现有功能；
+新增请求全部带loadSeq守卫防过期响应。
+
+## 44. v6 通用约束
+
+- 本轮独占：§42→factor.js；§43→stock.js；其余新文件。leader相关3文件归v5 agent，勿碰
+- live_query.py 子进程会真实登录API：agent验证时**每次只跑一个**、确认无其他拉取进程后再跑
+  （当前无拉取任务在运行，可以实测）；验证后清理live_cache测试文件可保留（当日缓存本来就要）
+- ARCHITECTURE §0 的"禁止import AmazingData"按§40修订理解
+- 其余约定（clean_json/日期str/UTF-8/TestClient不重启8088）同前
+
+---
+
+# v7 契约：王绍涵因子（放量洗盘-穿线-回踩BBI 形态战法）
+
+## 45. 形态定义（所有实现统一用这套参数，常量放模块顶部可调）
+
+基于用户提供的操盘手法总结，五阶段确定性形态（全部用前复权口径的本地日线）：
+- **①放量破位洗盘 washout**：日t满足 low_t < min(low[t-25,t-5])（跌破排除近5日后的前20日最低）
+  且 volume_t >= 1.5×vma20；且随后15日内 close 收复破位日 close（假破位确认，否则不算）。
+  washout_low = 破位日起15日内最低 low。
+- **②一阳穿多线 pierce**：washout 后 40 个交易日内，日p满足：昨日 close < max(MA5,10,20,30,60)，
+  今日 close > 全部(MA5,10,20,30,60)，阳线 ret>=0.04，volume>=1.5×vma20。形态确立。
+- **回本目标价 target = 2×washout_low**（操盘资金回本位=最低点翻倍；第一波通常不回头）。
+- **③首次回踩BBI**：pierce 后曾连续>=5日 close>BBI，之后首个 low<=BBI 且 close>=0.97×BBI 的日子
+  （砸到BBI但未跌穿站稳）→ 主升浪临界（战法核心买点）。
+- **④主升浪**：③之后 close>BBI 且 BBI 5日斜率>0。
+- **⑤盘整杀30日线**：④之后从阶段高点回撤触及MA30（low<=MA30）→ 最后一波观察区。
+- **失效**：close < washout_low，或 close 连续10日 < MA60。失效后重置等待新①。
+
+## 46. 实现（qsys/wshf.py + qsys/factors/user_wshf.py + EDIT qsys/signals.py、qsys/screener.py、
+webapp/routers/signals.py、webapp/static/js/stock.js —— 本模块独占这些编辑）
+
+qsys/wshf.py：
+```python
+def stock_wshf_report(code, lookback=500) -> dict   # 单股形态阶段报告（个股页卡片用）
+    # {"code","name","as_of","stage":0..5(0=无形态),"stage_name","stage_desc",
+    #  "events":{"washout_date","washout_low","pierce_date","pierce_price",
+    #            "bbi_touch_date","wave_high","invalidated":bool,"invalid_date"},
+    #  "target_2x":..,"upside_to_target":..,   # (target/close-1)
+    #  "markers":[{date,kind:"washout"|"pierce"|"bbi_touch",price,label:"洗"|"穿"|"踩"}],
+    #  "lines":[{price,label:"回本位(2×低点)"|"形态低点",kind:"target"|"floor"}],
+    #  "advice_note":"阶段③为该战法定义的主升浪临界买点...","disclaimer":...}
+def wshf_wide(panel) -> DataFrame    # 全市场宽表因子值（供factor注册与screener复用）
+    # 连续打分：washout确认+1.0×指数衰减(半衰期20日) + pierce+1.5×衰减(10日)
+    #  + 近3日内出现③首踩BBI +2.5 + (close>BBI且BBI5日斜率>0)+0.5
+    #  + 0.5×clip(target/close-1, 0, 1)（距回本位空间）；无形态=0；失效清零
+    # 事件逻辑允许沿时间轴的单层循环（列向量化），全市场目标<60s
+```
+user_wshf.py：@factor(name="wshf", category="pattern", description="王绍涵因子：放量洗盘→一阳穿多线→回踩BBI主升浪形态打分") 包 wshf_wide。
+signals.py 修改：规则集加 "wshf_stage"（今日处于③或③后2日内 +2.5；今日=pierce日 +1.5；
+今日触发失效 -2.0；desc写清）；接入现有score/verdict体系，历史回放同样纳入。
+screener.py 修改：新增两个信号 wshf_pierce(今日一阳穿多线且有洗盘前置)、
+wshf_bbi_touch(今日首次回踩BBI=主升浪临界)，复用 wshf_wide 的事件矩阵，desc中文。
+routers/signals.py 修改：加 GET /api/wshf/{code}?lookback=500 → stock_wshf_report。
+stock.js 修改：右侧栏"今日信号"卡下方加「王绍涵形态」卡片：阶段badge(0灰/①②青/③金色高亮/
+④红/⑤橙/失效紫)+阶段说明+关键事件时间价格表+距回本位%+免责；
+主图叠加：markers(洗/穿/踩 三种pin/箭头,与既有标记区分)+两条markLine(回本位金色虚线/形态低点灰色虚线)；
+接口失败静默隐藏卡片。带loadSeq守卫。
+
+## 47. 验证要求
+
+- 用户示例（蓝思科技 300433.SZ，2026年3-4月洗盘、4月中穿线、后回踩BBI主升）作为**基准校验**：
+  stock_wshf_report("300433.SZ") 必须识别出 2026-03~04 的washout与pierce（日期打印出来人工比对合理）
+- wshf 因子注册后跑 run_backtest("wshf", start="20230101", save=False) 打印IC（事件型稀疏因子
+  IC可能不高，如实报告）；另跑 screener.scan(force=True) 打印两个新信号今日命中数
+- signals报告用300433验证wshf_stage规则出现在rules里；node --check stock.js；py_compile全部
+
+---
+
+# v8 契约：AI战法顾问（大模型指点买卖点位）
+
+## 48. Prompt定义（qsys/ai_advisor.py 顶部常量，逐字使用）
+
+STRATEGY_PROMPT（战法系统提示词）：
+```
+你是一位深谙A股游资操盘手法的交易顾问，精通"王绍涵战法"——一套基于操盘资金行为的中线形态战法。
+
+【形态五阶段】
+① 放量破位洗盘：股价放量（≥1.5倍20日均量）跌破前期支撑（前20-30日低点），但15日内快速收复——这是操盘资金的洗盘动作，不是真破位。破位后的最低点是"形态低点"，全形态的生命线。
+② 一阳穿多线：洗盘后40个交易日内，一根放量大阳线（涨幅≥4%）收盘一举站上所有主要均线（MA5/10/20/30/60）——形态确立，主力开始拉升。
+③ 第一波（回本波）：穿线后第一波通常不回头，操盘资金在快速回本。回本目标位=形态低点×2（业内操盘资金回本的涨幅就是最低点拉翻倍）。第一波未到回本位前的回调不是买点。
+④ 第一次回踩BBI：第一波后的大调整会砸到BBI线（(MA3+MA6+MA12+MA24)/4）。第一次回踩BBI且收盘守住（≥0.97×BBI）是全战法最关键的买点——之后将起最猛烈的主升浪。
+⑤ 主升浪与尾声：主升浪后盘整一般杀到30日均线，再开启最后一波，之后形态结束。
+【失效条件】收盘跌破形态低点，或连续10日收于MA60下方——形态失效，无条件离场。
+【风控铁律】跌破形态低点止损；只做确定性利润，不赌超级大牛股；市场情绪退潮期降低仓位与预期。
+```
+
+ADVISOR_INSTRUCTIONS（输出指导提示词）：
+```
+你将收到当前市场或个股的结构化数据快照（系统已按规则预判了形态阶段，仅供参考，你需独立复核）。严格按王绍涵战法框架分析：
+
+【个股快照时】输出：
+1. 阶段判定：当前处于战法哪个阶段（或无形态/已失效），引用数据中的具体日期和价格作依据；若与系统预判不一致，说明理由
+2. 买卖点位（给具体数字）：
+   - 有买点→入场价位区间+对应战法条目；无买点→明确"观察等待"，写清等什么（如"等回踩BBI至XX元附近且收盘守住"）
+   - 止损位：形态低点或BBI，写明价格
+   - 目标位：回本位(2×形态低点)及之后空间
+3. 风险提示：追高风险/量能不配合/情绪周期不利等，指向数据里的证据
+
+【市场复盘快照时】输出：
+1. 情绪周期研判与仓位建议（退潮期只储备①②阶段标的不动手、冰点期等启动、发酵/高潮期正常执行战法）
+2. 主线板块与值得进观察池的方向
+3. 明日关注清单中哪些符合战法阶段、分别等什么触发条件
+
+通用要求：语言精炼直接，像操盘手复盘笔记；数据不足处明说缺什么，不编造；最后一行固定为：以上为规则化分析，不构成投资建议。
+```
+
+## 49. 实现（qsys/ai_advisor.py + webapp/routers/ai.py + EDIT review.js、datamgmt.js —— 本模块独占这两个js；stock.js的按钮由主会话在wshf agent完成后添加，你不要碰stock.js）
+
+qsys/ai_advisor.py：
+- 配置 data/ai_config.json {"base_url":"https://api.openai.com/v1","api_key":"","model":"gpt-4o-mini"}；
+  get_config(mask=True)（key只回尾4位）、save_config(d)（合并更新）
+- build_stock_context(code) -> str：文本化个股快照（调既有模块拼装）：基本信息(名称/收盘/涨跌幅)、
+  近60日K线关键统计(高低点/量能对比)、均线与BBI最新值、qsys.signals.stock_signal_report 摘要
+  (verdict/score/触发规则/建议价位)、qsys.wshf.stock_wshf_report 全量(阶段/事件/回本位——若模块
+  尚不存在则ImportError容错跳过该段并注明)、indicators.support_resistance 支撑压力、未回补缺口、
+  live_cache当日基本面(有缓存才用，不现拉)。分节标题+紧凑键值行，总长控制在6000字内
+- build_review_context(date=None) -> str：文本化 review.market_review 全量（情绪周期/赚钱效应/
+  主线板块/涨停梯队前20/龙虎榜透视/风格罗盘/明日关注全列）
+- advise(ctx_type, code=None, date=None) -> dict：组messages=[{"role":"system","content":
+  STRATEGY_PROMPT+"\n\n"+ADVISOR_INSTRUCTIONS},{"role":"user","content":context}]，
+  urllib POST {base_url}/chat/completions（Authorization Bearer, temperature=0.3, timeout=180s），
+  返回 {"ok":true,"text":...,"model","usage":{prompt/completion tokens},"context_chars":N}；
+  未配置key→{"ok":false,"reason":"未配置API Key，请到数据管理页填写"}；HTTP错误透出status与body摘要
+- test_connection() -> dict：发一条"回复OK两个字"的最小请求验证连通
+
+routers/ai.py：GET /api/ai/config、POST /api/ai/config、POST /api/ai/test、
+POST /api/ai/advise body {"type":"stock"|"review","code":,"date":}（threading.Lock串行防并发烧钱）、
+GET /api/ai/prompts（返回两段prompt原文供前端查看）。clean_json出口。
+
+review.js 修改（最小侵入）：页头加「AI战法点评」按钮→POST /api/ai/advise {"type":"review"}→
+loading("调用大模型分析中，约10-30秒")→响应text渲染在页顶可折叠卡片（white-space:pre-wrap，
+带关闭按钮与"查看战法prompt"小链接弹出prompts）；未配置→toast提示并给出跳数据管理页链接。
+datamgmt.js 修改（最小侵入）：加「AI模型配置」卡片：base_url/model 文本框、api_key密码框
+（GET config显示掩码，留空提交=不修改key）、「保存」、「测试连接」（POST test显示结果）、
+说明文字（兼容任何OpenAI格式API：OpenAI/DeepSeek/Moonshot/本地Ollama等，key仅存本地
+data/目录不入git）。
+
+验证：py_compile；TestClient：GET config(掩码)、POST config存假key、POST advise在假key下
+返回ok:false且reason含HTTP错误（结构正确即可，无真实key不强求成功）、GET prompts；
+build_stock_context("000001.SZ")与build_review_context()实际生成并打印前500字；
+node --check两个js。

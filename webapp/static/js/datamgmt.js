@@ -261,6 +261,90 @@
     renderQuality(box, data);
   }
 
+  // ---------- AI模型配置卡片（GET/POST /api/ai/config、POST /api/ai/test） ----------
+  async function loadAiConfig(root) {
+    const box = root.querySelector('#dm-ai-body');
+    if (!box) return;
+    let cfg;
+    try {
+      cfg = await Q.api('/ai/config');
+    } catch (e) {
+      if (root.isConnected) {
+        box.innerHTML = '<div class="up">AI配置加载失败: ' + esc((e && e.message) || e) + '</div>';
+      }
+      return;
+    }
+    if (!root.isConnected) return;
+    cfg = cfg || {};
+    const keyPlaceholder = cfg.api_key
+      ? ('已保存 ' + cfg.api_key + '（留空提交=不修改）')
+      : '未配置，请粘贴 API Key';
+    box.innerHTML =
+      '<div class="form-row" style="flex-wrap:wrap;gap:8px">' +
+      '<label>接口地址 <input type="text" id="dm-ai-url" style="width:270px" value="' +
+      esc(cfg.base_url || '') + '" placeholder="https://api.openai.com/v1"></label>' +
+      '<label>模型 <input type="text" id="dm-ai-model" style="width:150px" value="' +
+      esc(cfg.model || '') + '" placeholder="gpt-4o-mini"></label>' +
+      '<label>API Key <input type="password" id="dm-ai-key" style="width:230px" ' +
+      'placeholder="' + esc(keyPlaceholder) + '"></label>' +
+      '</div>' +
+      '<div class="form-row">' +
+      '<button class="btn-primary" id="dm-ai-save">保存</button>' +
+      '<button class="btn" id="dm-ai-test">测试连接</button>' +
+      '<span id="dm-ai-status" class="dim"></span>' +
+      '</div>' +
+      '<div class="dim" style="font-size:12px;margin-top:6px;line-height:1.6">' +
+      '兼容任何 OpenAI 格式 API：OpenAI / DeepSeek / Moonshot / 本地 Ollama 等，' +
+      '填对应 base_url（如 https://api.deepseek.com/v1）与模型名即可。' +
+      'API Key 仅保存在本地 data/ 目录，不入 git。</div>';
+
+    const status = box.querySelector('#dm-ai-status');
+    const btnSave = box.querySelector('#dm-ai-save');
+    const btnTest = box.querySelector('#dm-ai-test');
+
+    btnSave.addEventListener('click', async function () {
+      btnSave.disabled = true;
+      const body = {
+        base_url: box.querySelector('#dm-ai-url').value.trim(),
+        model: box.querySelector('#dm-ai-model').value.trim()
+      };
+      const key = box.querySelector('#dm-ai-key').value.trim();
+      if (key) body.api_key = key;   // 留空=不修改 key
+      try {
+        await Q.api('/ai/config', { method: 'POST', body: body });
+        Q.toast('AI配置已保存', 'success');
+        loadAiConfig(root);          // 重新拉取（刷新掩码显示）
+      } catch (e) {
+        Q.toast('保存失败: ' + ((e && e.message) || e), 'error');
+        btnSave.disabled = false;
+      }
+    });
+
+    btnTest.addEventListener('click', async function () {
+      btnTest.disabled = true;
+      if (status) { status.className = 'dim'; status.textContent = '测试中…'; }
+      let r = null, err = null;
+      try {
+        r = await Q.api('/ai/test', { method: 'POST', body: {} });
+      } catch (e) {
+        err = (e && e.message) ? e.message : String(e);
+      }
+      btnTest.disabled = false;
+      if (!status) return;
+      if (err) {
+        status.className = 'up';
+        status.textContent = '测试失败: ' + err;
+      } else if (r && r.ok) {
+        status.className = 'down';
+        status.textContent = '连接成功（' + (r.model || '') + '）：' +
+          String(r.text || 'OK').slice(0, 40);
+      } else {
+        status.className = 'up';
+        status.textContent = '测试失败: ' + ((r && r.reason) || '未知错误');
+      }
+    });
+  }
+
   // ---------- 主渲染 ----------
   function render(root, st) {
     const panel = st.panel;
@@ -332,6 +416,11 @@
     html += '<div class="card"><div class="card-title">数据质量 <span class="sub">/api/quality/report</span></div>' +
       '<div id="dm-quality-body"><div class="dim">加载质量报告…</div></div></div>';
     html += '</div>';
+
+    // AI模型配置卡片（异步填充，独立降级）
+    html += '<div class="card"><div class="card-title">AI模型配置 ' +
+      '<span class="sub">OpenAI 兼容 API · 供「AI战法点评」调用</span></div>' +
+      '<div id="dm-ai-body"><div class="dim">加载AI配置…</div></div></div>';
 
     // 最近更新状态（state.json）
     html += '<div class="grid-2">';
@@ -405,9 +494,10 @@
       if (root.isConnected && r && r.running) startRebuildPolling(root);
     }).catch(function () { /* 忽略 */ });
 
-    // 自动化流水线 + 数据质量卡片（独立加载，互不影响）
+    // 自动化流水线 + 数据质量 + AI配置卡片（独立加载，互不影响）
     loadPipeline(root);
     loadQuality(root);
+    loadAiConfig(root);
   }
 
   async function refresh(root) {
