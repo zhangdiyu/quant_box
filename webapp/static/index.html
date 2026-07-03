@@ -1,0 +1,106 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>A股量化系统</title>
+  <link rel="stylesheet" href="/static/css/style.css" />
+</head>
+<body>
+  <!-- 顶部导航：9个tab（v2 契约顺序，ARCHITECTURE.md 第12节） -->
+  <header id="topbar">
+    <div class="logo"><em>Q</em> A股量化系统</div>
+    <nav id="nav">
+      <a href="#/overview" data-page="overview">市场总览</a>
+      <a href="#/review" data-page="review">每日复盘</a>
+      <a href="#/scanner" data-page="scanner">扫描器</a>
+      <a href="#/stock" data-page="stock">个股分析</a>
+      <a href="#/factor" data-page="factor">因子实验室</a>
+      <a href="#/portfolio" data-page="portfolio">组合回测</a>
+      <a href="#/sector" data-page="sector">板块强势</a>
+      <a href="#/journal" data-page="journal">交易日志</a>
+      <a href="#/data" data-page="data">数据管理</a>
+    </nav>
+  </header>
+
+  <!-- 页面容器 -->
+  <main id="page"></main>
+
+  <!-- 按序加载：echarts → common → 各页面js → 路由
+       （新页面js可能尚未就绪，404不影响其余脚本执行；路由对未注册页面有兜底） -->
+  <script src="/static/vendor/echarts.min.js"></script>
+  <script src="/static/js/common.js"></script>
+  <script src="/static/js/overview.js"></script>
+  <script src="/static/js/review.js"></script>
+  <script src="/static/js/scanner.js"></script>
+  <script src="/static/js/stock.js"></script>
+  <script src="/static/js/factor.js"></script>
+  <script src="/static/js/portfolio.js"></script>
+  <script src="/static/js/sector.js"></script>
+  <script src="/static/js/journal.js"></script>
+  <script src="/static/js/datamgmt.js"></script>
+
+  <!-- 路由：hashchange → 解析 #/page?params → Q.pages[name].mount(el, params) -->
+  <script>
+    (function () {
+      'use strict';
+
+      // 解析 location.hash → {name, params}
+      function parseHash() {
+        let h = location.hash || '#/overview';
+        if (h.slice(0, 2) !== '#/') return { name: 'overview', params: {} };
+        const s = h.slice(2);
+        const qi = s.indexOf('?');
+        const name = (qi >= 0 ? s.slice(0, qi) : s) || 'overview';
+        const params = {};
+        if (qi >= 0) {
+          new URLSearchParams(s.slice(qi + 1)).forEach(function (v, k) { params[k] = v; });
+        }
+        return { name: name, params: params };
+      }
+
+      function render() {
+        const parsed = parseHash();
+        const name = parsed.name;
+
+        // nav 高亮当前tab
+        document.querySelectorAll('#nav a').forEach(function (a) {
+          a.classList.toggle('active', a.dataset.page === name);
+        });
+
+        const container = document.getElementById('page');
+        container.innerHTML = '';
+        if (window.Q && Q._pruneCharts) Q._pruneCharts(); // 清理上一页遗留的图表实例
+
+        // 每次导航创建全新的包装节点传给 mount：切页后旧节点脱离文档，
+        // 页面内的 isConnected 守卫/轮询自停/resize解绑才能正确生效
+        const el = document.createElement('div');
+        el.className = 'page-view';
+        container.appendChild(el);
+
+        const page = window.Q && Q.pages ? Q.pages[name] : null;
+        if (!page || typeof page.mount !== 'function') {
+          el.innerHTML = '<div class="error-block">页面「' + name +
+            '」不存在或其脚本尚未加载</div>';
+          document.title = 'A股量化系统';
+          return;
+        }
+        document.title = (page.title || name) + ' - A股量化系统';
+        try {
+          page.mount(el, parsed.params);
+        } catch (e) {
+          const msg = (e && e.message) ? e.message : String(e);
+          if (window.Q && Q.toast) Q.toast('页面渲染出错: ' + msg, 'error');
+          el.innerHTML = '<div class="error-block">页面渲染出错: ' + msg + '</div>';
+        }
+      }
+
+      window.addEventListener('hashchange', render);
+      if (!location.hash) {
+        location.replace('#/overview'); // 默认页（replace 不产生历史记录）
+      }
+      render();
+    })();
+  </script>
+</body>
+</html>

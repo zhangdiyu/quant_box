@@ -1,0 +1,21 @@
+# 数据目录（体积大，本地生成/拉取）
+data/
+ad_cache/
+
+# 第三方SDK仓库克隆（AmazingData wheel来源，见README安装说明）
+xysz_src/
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+.venv/
+
+# 系统/编辑器
+.DS_Store
+Thumbs.db
+nohup.out
+
+# Claude Code 会话状态
+.claude/scheduled_tasks.lock
+.claude/settings.local.json

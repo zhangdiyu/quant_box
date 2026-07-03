@@ -1,0 +1,6 @@
+tgw>=1.0.8.7
+AmazingData>=1.1.4
+pandas>=1.5
+pyarrow>=12.0
+fastapi
+uvicorn[standard]

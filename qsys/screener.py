@@ -1,0 +1,399 @@
+# -*- coding: utf-8 -*-
+"""
+扫描器模块（ARCHITECTURE.md 第13节契约）。
+
+scan(date=None, force=False)：对指定交易日全市场跑一遍技术信号扫描，
+全部信号基于 Panel 宽表向量化计算（不逐股读文件），结果缓存
+data/screener/{date}.json，缓存命中直接返回（force=True 强制重算）。
+
+信号清单（key → 中文名）：
+- vol_breakout    放量突破：成交额>2倍20日均额 且 收盘创前60日新高
+- bbi_cross_up    站上BBI：昨收<昨BBI 且 今收>今BBI
+- macd_golden     MACD金叉：DIF 昨日在 DEA 下方、今日上穿
+- near_gap        接近缺口：距最近未回补缺口区间边缘<3%（近120日缺口，
+                  回补判定用未来最低价的反向 cummin / 未来最高价的反向 cummax）
+- inflow_streak   连续资金流入：mfv(=amount*clv) 连续≥3日>0 且 5日流入强度居截面前10%
+- oversold_bounce 超跌反弹：昨日RSI14<30 且 今日阳线 且 成交额>1.5倍20日均额
+- limit_up        今日涨停(近似)：涨幅达板别近似阈值 且 收盘=最高
+- broken_limit    炸板(近似)：盘中触及涨停阈值但收盘未封住
+
+涨跌停阈值按代码前缀分板别：60/00→0.10、30/68→0.20、8/4开头→0.30
+（近似触发线分别取 9.8% / 19.8% / 29%）。
+
+容忍 panel 部分数据：NaN 行情在所有布尔比较中自然为 False，被排除。
+"""
+
+import json
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+
+from qsys import data
+
+# 缓存目录（模块自行 mkdir）
+CACHE_DIR = data.DATA_ROOT / "screener"
+
+# 计算窗口（交易日）：缺口需要 121+1，ewm(MACD/RSI) 需要足够行数收敛
+_TAIL = 160
+# 缺口只看近 120 日
+_GAP_TAIL = 122
+# 每个信号最多返回的股票数
+_MAX_STOCKS = 80
+
+# 信号中文名与一句话说明（契约要求的 name / desc）
+_SIGNAL_META = {
+    "vol_breakout": ("放量突破", "成交额>2倍20日均额且收盘创前60日新高"),
+    "bbi_cross_up": ("站上BBI", "收盘价由下向上穿越多空指标BBI"),
+    "macd_golden": ("MACD金叉", "DIF昨日低于DEA、今日上穿DEA"),
+    "near_gap": ("接近缺口", "现价距最近未回补缺口区间边缘不足3%"),
+    "inflow_streak": ("连续资金流入", "资金流连续3日以上净流入且5日流入强度居截面前10%"),
+    "oversold_bounce": ("超跌反弹", "昨日RSI14<30且今日放量收阳(量>1.5倍20日均额)"),
+    "limit_up": ("今日涨停(近似)", "涨幅达板别阈值且收盘=最高价(按日线近似判定)"),
+    "broken_limit": ("炸板(近似)", "盘中最高触及涨停阈值但收盘未封住(按日线近似判定)"),
+}
+
+
+# ---------------------------------------------------------------------------
+# 小工具
+# ---------------------------------------------------------------------------
+
+def _jf(v, nd=6):
+    """JSON 安全 float：NaN/Inf/异常 -> None，其余 round(nd)。"""
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return None
+    if not np.isfinite(f):
+        return None
+    return round(f, nd)
+
+
+def limit_thresholds(codes):
+    """按代码前缀分板别的涨跌停阈值。
+
+    返回 (exact, trigger) 两个 pd.Series（index=code）：
+    - exact：精确阈值  60/00主板 0.10、30/68创业科创 0.20、8/4北交 0.30
+    - trigger：近似触发线 9.8% / 19.8% / 29%（日线数据只能近似判定涨停）
+    """
+    exact, trig = [], []
+    for c in codes:
+        s = str(c)
+        if s.startswith(("30", "68")):
+            e, t = 0.20, 0.198
+        elif s.startswith(("8", "4")):
+            e, t = 0.30, 0.290
+        else:  # 60/00 主板（其余前缀也按主板兜底）
+            e, t = 0.10, 0.098
+        exact.append(e)
+        trig.append(t)
+    idx = pd.Index(codes)
+    return pd.Series(exact, index=idx), pd.Series(trig, index=idx)
+
+
+def _resolve_date(panel, date):
+    """把入参日期解析成 panel 中的实际交易日（<=date 的最后一个交易日）。
+
+    v1 教训：整数会被 pandas 当纳秒时间戳，必须先 str() 再 to_datetime。
+    """
+    dates = panel.dates
+    if len(dates) == 0:
+        raise ValueError("panel 无数据，请先构建 panel")
+    if date is None or str(date).strip() == "":
+        return dates[-1]
+    ts = pd.to_datetime(str(date).strip())
+    valid = dates[dates <= ts]
+    if len(valid) == 0:
+        raise ValueError(f"日期 {date} 早于 panel 起始日 {dates[0].date()}")
+    return valid[-1]
+
+
+def _clv_mfv(close, high, low, amount):
+    """宽表向量化资金流代理 mfv = amount * clv（同 qsys.sector 定义）。
+
+    clv = (2c-h-l)/(h-l)；h==l 时置 0；clip 到 [-1,1]；行情缺失保持 NaN。
+    """
+    rng = high - low
+    clv = (2.0 * close - high - low).div(rng.where(rng != 0))
+    clv = clv.replace([np.inf, -np.inf], np.nan).clip(-1.0, 1.0)
+    flat = (rng == 0) & close.notna() & high.notna() & low.notna()
+    clv = clv.mask(flat, 0.0)
+    return amount * clv
+
+
+def _consecutive_true(df_bool):
+    """宽表向量化：每列「截至当日连续 True 的天数」（float DataFrame）。"""
+    cum = df_bool.cumsum()
+    reset = cum.where(~df_bool).ffill().fillna(0)
+    return (cum - reset).astype(float)
+
+
+def _wide_rsi(cadj, n=14):
+    """宽表 Wilder RSI（ewm alpha=1/n）。除零保护：跌幅均值为0时 RSI=100。"""
+    delta = cadj.diff()
+    gain = delta.clip(lower=0.0)
+    loss = (-delta).clip(lower=0.0)
+    avg_gain = gain.ewm(alpha=1.0 / n, adjust=False, min_periods=n).mean()
+    avg_loss = loss.ewm(alpha=1.0 / n, adjust=False, min_periods=n).mean()
+    rs = avg_gain.div(avg_loss.where(avg_loss > 0))
+    rsi = 100.0 - 100.0 / (1.0 + rs)
+    # avg_loss==0 且 avg_gain 有效 → 全涨无跌，RSI=100
+    rsi = rsi.mask((avg_loss <= 0) & avg_gain.notna() & avg_loss.notna(), 100.0)
+    return rsi
+
+
+# ---------------------------------------------------------------------------
+# 缺口信号（宽表向量化，反向 cummin/cummax 判回补）
+# ---------------------------------------------------------------------------
+
+def _near_gap(hadj, ladj, c_last_adj, f_last):
+    """接近未回补缺口信号。
+
+    入参均为后复权口径：hadj/ladj 为近 ~121 日宽表（多1行做 shift），
+    c_last_adj 为当日后复权收盘 Series，f_last 为当日复权因子（用于把
+    缺口价换算回与前端图表一致的前复权/现价口径）。
+
+    返回 (mask: bool Series, extras: dict[code -> dict])。
+    """
+    prev_h = hadj.shift(1)
+    prev_l = ladj.shift(1)
+
+    # 缺口日判定（幅度阈值 0.5%）：up 缺口区间 [high_{t-1}, low_t]，down 对称
+    up_gap = ladj > prev_h * 1.005
+    dn_gap = hadj < prev_l * 0.995
+
+    # 回补判定：未来（不含当日）最低价的反向 cummin / 最高价的反向 cummax
+    rev_min_low = ladj.iloc[::-1].cummin().iloc[::-1].shift(-1)
+    rev_max_high = hadj.iloc[::-1].cummax().iloc[::-1].shift(-1)
+    up_unfilled = up_gap & ~(rev_min_low <= prev_h)    # 未来低点未触及下沿
+    dn_unfilled = dn_gap & ~(rev_max_high >= prev_l)   # 未来高点未触及上沿
+
+    n = len(ladj)
+    codes = list(ladj.columns)
+    pos = np.arange(n).reshape(-1, 1)
+    up_pos = np.where(up_unfilled.to_numpy(), pos, -1).max(axis=0)
+    dn_pos = np.where(dn_unfilled.to_numpy(), pos, -1).max(axis=0)
+    use_up = up_pos >= dn_pos                # 取最近一个未回补缺口（同日不可能两种都出现）
+    sel_pos = np.where(use_up, up_pos, dn_pos)
+    has_gap = sel_pos >= 0
+
+    rows = np.clip(sel_pos, 0, None).reshape(1, -1)
+    take = lambda df: np.take_along_axis(df.to_numpy(dtype=np.float64), rows, axis=0)[0]
+    lo = np.where(use_up, take(prev_h), take(hadj))    # 区间下沿
+    hi = np.where(use_up, take(ladj), take(prev_l))    # 区间上沿
+
+    c = c_last_adj.to_numpy(dtype=np.float64)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        inside = (c >= lo) & (c <= hi)
+        dist = np.where(
+            inside, 0.0,
+            np.minimum(np.abs(c - lo), np.abs(c - hi)) / np.where(c > 0, c, np.nan),
+        )
+    ok = has_gap & np.isfinite(dist) & (dist < 0.03)
+    mask = pd.Series(ok, index=codes)
+
+    # 缺口价换算回现价口径（除以当日复权因子，与前端 qfq 图表一致）
+    f = f_last.reindex(codes).to_numpy(dtype=np.float64)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        lo_disp = np.where(f > 0, lo / f, np.nan)
+        hi_disp = np.where(f > 0, hi / f, np.nan)
+    date_strs = np.array([str(d.date()) for d in ladj.index])
+    gap_dates = date_strs[np.clip(sel_pos, 0, None)]
+
+    extras = {}
+    for j, code in enumerate(codes):
+        if not ok[j]:
+            continue
+        extras[code] = {
+            "gap_kind": "up" if use_up[j] else "down",
+            "gap_date": str(gap_dates[j]),
+            "gap_low": _jf(lo_disp[j], 3),
+            "gap_high": _jf(hi_disp[j], 3),
+            "dist_pct": _jf(dist[j] * 100, 2),
+        }
+    return mask, extras
+
+
+# ---------------------------------------------------------------------------
+# 主计算
+# ---------------------------------------------------------------------------
+
+def _stock_rows(panel, mask, c_last, r_last, a_last, extras=None):
+    """把布尔信号 Series 转成契约的 stocks 列表（按 amount 降序，≤80条）。
+
+    extras：code -> dict 或 code -> 标量 的映射（信号专属字段）。
+    返回 (rows, total_count)。
+    """
+    mask = mask.fillna(False).astype(bool)
+    hit = mask.index[mask]
+    total = int(len(hit))
+    order = a_last.reindex(hit).sort_values(ascending=False, na_position="last")
+    rows = []
+    for code in order.index[:_MAX_STOCKS]:
+        row = {
+            "code": str(code),
+            "name": panel.name_of(code),
+            "close": _jf(c_last.get(code), 3),
+            "ret": _jf(r_last.get(code), 4),
+            "amount": _jf(a_last.get(code), 0),
+        }
+        if extras is not None:
+            row["extra"] = extras.get(code)
+        rows.append(row)
+    return rows, total
+
+
+def _compute(panel, ts):
+    """在 ts 交易日截面上计算全部信号（宽表向量化，只切近 _TAIL 日数据）。"""
+    # --- 数据切片（只取尾部窗口，控制内存与耗时） ---
+    close = panel.close.loc[:ts].tail(_TAIL)
+    open_ = panel.open.loc[:ts].tail(_TAIL)
+    high = panel.high.loc[:ts].tail(_TAIL)
+    low = panel.low.loc[:ts].tail(_TAIL)
+    amount = panel.amount.loc[:ts].tail(_TAIL)
+    factor = panel.factor.loc[:ts].tail(_TAIL)
+    cadj = panel.close_adj.loc[:ts].tail(_TAIL)
+    ret = panel.returns.loc[:ts].tail(_TAIL)
+    if len(close) < 3:
+        raise ValueError("panel 数据不足，无法扫描")
+
+    codes = list(close.columns)
+    c_last = close.iloc[-1]          # 当日原始收盘（展示用）
+    a_last = amount.iloc[-1]
+    r_last = ret.iloc[-1]            # 当日复权收益
+    f_last = factor.iloc[-1]
+
+    signals = {}
+    counts = {}
+
+    def _put(key, mask, extras=None):
+        name, desc = _SIGNAL_META[key]
+        rows, total = _stock_rows(panel, mask, c_last, r_last, a_last, extras)
+        signals[key] = {"name": name, "desc": desc, "stocks": rows}
+        counts[key] = total
+
+    # --- 1. 放量突破：amount > 2×前20日均额 且 close_adj > 前60日最高(不含当日) ---
+    amt_ma20 = amount.rolling(20, min_periods=10).mean().shift(1)   # 不含当日的20日均额
+    amt_ratio = amount.div(amt_ma20.where(amt_ma20 > 0))
+    hi60 = cadj.rolling(60, min_periods=30).max().shift(1)
+    vb_mask = (amt_ratio.iloc[-1] > 2.0) & (cadj.iloc[-1] > hi60.iloc[-1])
+    with np.errstate(invalid="ignore", divide="ignore"):
+        hi60_disp = hi60.iloc[-1] / f_last.where(f_last > 0)        # 前高换算回现价口径
+    vb_extras = {
+        c: {"amt_ratio": _jf(amt_ratio.iloc[-1].get(c), 2),
+            "prev_high_60": _jf(hi60_disp.get(c), 3)}
+        for c in vb_mask.index[vb_mask.fillna(False)]
+    }
+    _put("vol_breakout", vb_mask, vb_extras)
+
+    # --- 2. 站上BBI：昨close<昨BBI 且 今close>今BBI ---
+    bbi = (cadj.rolling(3).mean() + cadj.rolling(6).mean()
+           + cadj.rolling(12).mean() + cadj.rolling(24).mean()) / 4.0
+    bbi_mask = (cadj.iloc[-2] < bbi.iloc[-2]) & (cadj.iloc[-1] > bbi.iloc[-1])
+    with np.errstate(invalid="ignore", divide="ignore"):
+        bbi_disp = bbi.iloc[-1] / f_last.where(f_last > 0)
+    bbi_extras = {c: {"bbi": _jf(bbi_disp.get(c), 3)}
+                  for c in bbi_mask.index[bbi_mask.fillna(False)]}
+    _put("bbi_cross_up", bbi_mask, bbi_extras)
+
+    # --- 3. MACD金叉：DIF昨<DEA昨 且 DIF今>DEA今（宽表 ewm） ---
+    ema12 = cadj.ewm(span=12, adjust=False).mean()
+    ema26 = cadj.ewm(span=26, adjust=False).mean()
+    dif = ema12 - ema26
+    dea = dif.ewm(span=9, adjust=False).mean()
+    macd_mask = (dif.iloc[-2] < dea.iloc[-2]) & (dif.iloc[-1] > dea.iloc[-1])
+    # DIF/DEA 换算回现价口径便于展示
+    with np.errstate(invalid="ignore", divide="ignore"):
+        dif_disp = dif.iloc[-1] / f_last.where(f_last > 0)
+        dea_disp = dea.iloc[-1] / f_last.where(f_last > 0)
+    macd_extras = {c: {"dif": _jf(dif_disp.get(c), 4), "dea": _jf(dea_disp.get(c), 4)}
+                   for c in macd_mask.index[macd_mask.fillna(False)]}
+    _put("macd_golden", macd_mask, macd_extras)
+
+    # --- 4. 接近缺口：近120日最近未回补缺口，距区间边缘<3% ---
+    hadj = (high * factor).tail(_GAP_TAIL)
+    ladj = (low * factor).tail(_GAP_TAIL)
+    gap_mask, gap_extras = _near_gap(hadj, ladj, cadj.iloc[-1], f_last)
+    _put("near_gap", gap_mask, gap_extras)
+
+    # --- 5. 连续资金流入：mfv连续≥3日>0 且 5日flow_ratio进入截面前10% ---
+    mfv = _clv_mfv(close, high, low, amount)
+    streak = _consecutive_true(mfv > 0).iloc[-1]
+    flow_5d = mfv.rolling(5, min_periods=1).sum().iloc[-1]
+    amt_mean20 = amount.rolling(20, min_periods=10).mean().iloc[-1]
+    flow_ratio = flow_5d.div(amt_mean20.where(amt_mean20 > 0))
+    valid_fr = flow_ratio[np.isfinite(flow_ratio)]
+    q90 = valid_fr.quantile(0.9) if len(valid_fr) else np.nan
+    if np.isfinite(q90):
+        in_mask = (streak >= 3) & (flow_ratio >= q90)
+    else:
+        in_mask = pd.Series(False, index=close.columns)
+    in_extras = {c: {"streak_days": int(streak.get(c, 0)),
+                     "flow_ratio": _jf(flow_ratio.get(c), 3)}
+                 for c in in_mask.index[in_mask.fillna(False)]}
+    _put("inflow_streak", in_mask, in_extras)
+
+    # --- 6. 超跌反弹：昨RSI14<30 且 今日阳线 且 amount>1.5×20日均额 ---
+    rsi = _wide_rsi(cadj, 14)
+    ob_mask = ((rsi.iloc[-2] < 30.0)
+               & (close.iloc[-1] > open_.iloc[-1])
+               & (amt_ratio.iloc[-1] > 1.5))
+    ob_extras = {c: {"rsi_prev": _jf(rsi.iloc[-2].get(c), 1),
+                     "amt_ratio": _jf(amt_ratio.iloc[-1].get(c), 2)}
+                 for c in ob_mask.index[ob_mask.fillna(False)]}
+    _put("oversold_bounce", ob_mask, ob_extras)
+
+    # --- 7/8. 涨停 / 炸板（近似，按板别阈值） ---
+    exact, trig = limit_thresholds(codes)
+    lu_mask = r_last.ge(trig) & (c_last == high.iloc[-1])
+    # 盘中最高触及涨停：最高价复权涨幅 >= 触发线
+    prev_cadj = cadj.iloc[-2]
+    high_ret = (high.iloc[-1] * f_last).div(prev_cadj.where(prev_cadj > 0)) - 1.0
+    touched = high_ret.ge(trig)
+    bl_mask = touched & ~lu_mask.fillna(False)
+    lu_extras = {c: {"threshold": _jf(exact.get(c), 2)}
+                 for c in lu_mask.index[lu_mask.fillna(False)]}
+    bl_extras = {c: {"high_ret": _jf(high_ret.get(c), 4),
+                     "threshold": _jf(exact.get(c), 2)}
+                 for c in bl_mask.index[bl_mask.fillna(False)]}
+    _put("limit_up", lu_mask, lu_extras)
+    _put("broken_limit", bl_mask, bl_extras)
+
+    return {"as_of": str(ts.date()), "signals": signals, "counts": counts}
+
+
+# ---------------------------------------------------------------------------
+# 契约入口
+# ---------------------------------------------------------------------------
+
+def scan(date=None, force=False):
+    """全市场信号扫描。date=None 取 panel 最新交易日。
+
+    结果缓存 data/screener/{date}.json；缓存命中直接返回，force=True 重算。
+    """
+    panel = data.get_panel("stock")
+    ts = _resolve_date(panel, date)
+    as_of = str(ts.date())
+    cache_path = CACHE_DIR / f"{as_of}.json"
+    if cache_path.exists() and not force:
+        try:
+            return json.loads(cache_path.read_text(encoding="utf-8"))
+        except Exception:
+            pass  # 缓存损坏 → 重算覆盖
+
+    result = _compute(panel, ts)
+    try:
+        CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        cache_path.write_text(
+            json.dumps(result, ensure_ascii=False), encoding="utf-8"
+        )
+    except Exception:
+        pass  # 缓存写失败不影响返回
+    return result
+
+
+def list_cached_dates():
+    """已缓存扫描结果的日期列表（升序）。"""
+    if not CACHE_DIR.is_dir():
+        return []
+    return sorted(p.stem for p in CACHE_DIR.glob("*.json"))
