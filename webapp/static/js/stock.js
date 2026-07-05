@@ -88,6 +88,84 @@
     return '<div class="empty" style="padding:32px;text-align:center;color:#8b98a8;">' + esc(msg || "暂无数据") + "</div>";
   }
 
+  // 安全的轻量 Markdown：先整体转义HTML，再处理常用排版，不执行模型返回的标签/脚本。
+  function renderMarkdown(text) {
+    var source = String(text == null ? "" : text).replace(/\r\n?/g, "\n");
+    var codeBlocks = [];
+    source = source.replace(/```[^\n]*\n([\s\S]*?)```/g, function (_, code) {
+      var token = "@@AI_CODE_" + codeBlocks.length + "@@";
+      codeBlocks.push("<pre><code>" + esc(code.replace(/\n$/, "")) + "</code></pre>");
+      return token;
+    });
+    function inline(value) {
+      var out = esc(value);
+      out = out.replace(/`([^`]+)`/g, "<code>$1</code>");
+      out = out.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
+      out = out.replace(/__([^_]+)__/g, "<strong>$1</strong>");
+      out = out.replace(/(^|[^*])\*([^*\n]+)\*/g, "$1<em>$2</em>");
+      return out;
+    }
+    var lines = source.split("\n"), html = [], listType = null;
+    function closeList() {
+      if (listType) { html.push("</" + listType + ">"); listType = null; }
+    }
+    for (var i = 0; i < lines.length; i++) {
+      var line = lines[i], trimmed = line.trim();
+      if (/^@@AI_CODE_\d+@@$/.test(trimmed)) {
+        closeList(); html.push(trimmed); continue;
+      }
+      var tableNext = i + 1 < lines.length &&
+        /^\s*\|?[\s:|-]+\|[\s:|-]*\|?\s*$/.test(lines[i + 1]);
+      if (trimmed.indexOf("|") >= 0 && tableNext) {
+        closeList();
+        var headers = trimmed.replace(/^\||\|$/g, "").split("|");
+        i += 2;
+        var rows = [];
+        while (i < lines.length && lines[i].indexOf("|") >= 0 && lines[i].trim()) {
+          rows.push(lines[i].trim().replace(/^\||\|$/g, "").split("|")); i++;
+        }
+        i--;
+        html.push('<div class="ai-md-table-wrap"><table><thead><tr>' +
+          headers.map(function (cell) { return "<th>" + inline(cell.trim()) + "</th>"; }).join("") +
+          "</tr></thead><tbody>" + rows.map(function (row) {
+            return "<tr>" + row.map(function (cell) {
+              return "<td>" + inline(cell.trim()) + "</td>";
+            }).join("") + "</tr>";
+          }).join("") + "</tbody></table></div>");
+        continue;
+      }
+      var heading = trimmed.match(/^(#{1,4})\s+(.+)$/);
+      if (heading) {
+        closeList();
+        var level = heading[1].length + 2;
+        html.push("<h" + level + ">" + inline(heading[2]) + "</h" + level + ">");
+        continue;
+      }
+      var bullet = trimmed.match(/^[-*+]\s+(.+)$/);
+      var ordered = trimmed.match(/^\d+[.)]\s+(.+)$/);
+      if (bullet || ordered) {
+        var wanted = ordered ? "ol" : "ul";
+        if (listType !== wanted) { closeList(); listType = wanted; html.push("<" + wanted + ">"); }
+        html.push("<li>" + inline((bullet || ordered)[1]) + "</li>");
+        continue;
+      }
+      closeList();
+      if (!trimmed) continue;
+      if (/^---+$/.test(trimmed)) { html.push("<hr>"); continue; }
+      if (/^>\s?/.test(trimmed)) {
+        html.push("<blockquote>" + inline(trimmed.replace(/^>\s?/, "")) + "</blockquote>");
+      } else {
+        html.push("<p>" + inline(trimmed) + "</p>");
+      }
+    }
+    closeList();
+    var result = html.join("");
+    codeBlocks.forEach(function (block, index) {
+      result = result.replace("@@AI_CODE_" + index + "@@", block);
+    });
+    return result;
+  }
+
   function stars(n) {
     n = Math.max(1, Math.min(5, Math.round(n || 1)));
     var s = "";
@@ -117,6 +195,8 @@
     techSeq: 0,           // 官方技术指标请求序号（同上守卫）
     techExpanded: false,  // 官方技术指标面板展开状态
     techLoaded: false,    // 官方技术指标已发起过懒加载（换股时重置）
+    aiHistory: [],        // 当前股票AI对话历史 [{role,content}]
+    aiBusy: false,
     rtOn: false,          // 「实时模式」开关（每60秒自动 refresh+重绘）
     rtTimer: null         // 实时模式 setInterval 句柄
   };
@@ -696,7 +776,9 @@
   }
 
   function livePlaceholder(reason) {
-    return '<div title="' + esc(reason || "") + '" style="padding:18px 8px;text-align:center;color:#5a6675;font-size:12px;">实时通道不可用</div>';
+    return '<div style="padding:18px 8px;text-align:center;color:#8b98a8;font-size:12px;">' +
+      '<div style="color:#e8a838;margin-bottom:5px;">基本面暂不可用</div>' +
+      '<div style="word-break:break-word;">' + esc(reason || "实时通道不可用") + "</div></div>";
   }
 
   // 换股时重置 基本面速览 / 官方技术指标 两块状态（递增序号作废在途请求）
@@ -707,6 +789,8 @@
     state.fundFull = false;
     state.techLoaded = false;
     state.techExpanded = false;
+    state.aiHistory = [];
+    state.aiBusy = false;
     if (!root) return;
     var fd = root.querySelector("#stk-fund-date");
     if (fd) fd.textContent = "";
@@ -718,6 +802,8 @@
     if (asof) asof.textContent = "";
     var tb = root.querySelector("#stk-tech-body");
     if (tb) { tb.style.display = "none"; tb.innerHTML = ""; }
+    var aiMessages = root.querySelector("#stk-ai-messages");
+    if (aiMessages) aiMessages.innerHTML = emptyHTML("可以直接提问，系统会自动附带当前股票的K线、代码和基本面信息");
   }
 
   // 「⟳更新最新」「实时模式」按钮可用性：GET /api/live/status，available 才启用，否则 disabled + title 原因
@@ -854,9 +940,9 @@
 
   function fundRowsHTML(items) {
     return (items || []).map(function (it) {
-      return '<div style="display:flex;justify-content:space-between;gap:8px;padding:2px 0;border-bottom:1px solid #232c38;font-size:12px;">' +
-        '<span style="color:#8b98a8;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="' + esc(it.name) + '">' + esc(it.name) + "</span>" +
-        '<span style="color:#d8dee6;white-space:nowrap;">' + esc(fmtLiveVal(it.value)) + "</span></div>";
+      return '<div class="fund-metric">' +
+        '<span class="fund-metric-name" title="' + esc(it.name) + '">' + esc(it.name) + "</span>" +
+        '<span class="fund-metric-value">' + esc(fmtLiveVal(it.value)) + "</span></div>";
     }).join("");
   }
 
@@ -896,15 +982,28 @@
       return;
     }
     var html = [];
+    if (data.not_applicable) {
+      html.push('<div style="padding:7px 9px;margin-bottom:7px;border:1px solid #334254;' +
+        'background:#17212c;color:#9fb0c3;border-radius:4px;font-size:12px;">' +
+        '当前标的是ETF，不适用上市公司三大财务报表。下方显示ETF数据口径说明。</div>');
+    }
+    if (data.degraded) {
+      html.push('<div style="padding:6px 8px;margin-bottom:7px;border:1px solid #5b4721;' +
+        'background:#2a2418;color:#e8c46b;border-radius:4px;font-size:12px;">' +
+        '银河实时通道当前不可用，已回退本地PIT财报。' +
+        (data.live_reason ? '<div style="color:#a99b7a;margin-top:3px;">原因：' + esc(data.live_reason) + "</div>" : "") +
+        "</div>");
+    }
     if (!opts.full) {
       html.push(fundRowsHTML(items.slice(0, 10)));
       html.push('<div style="margin-top:6px;text-align:right;"><button id="stk-fund-all" style="font-size:12px;padding:2px 8px;">全部90项</button></div>');
     } else {
-      Object.keys(data.categories).forEach(function (cat) {
+      Object.keys(data.categories).forEach(function (cat, catIndex) {
         var arr = data.categories[cat];
         if (!Array.isArray(arr)) arr = [];
-        html.push('<details style="margin:4px 0;"><summary style="cursor:pointer;font-size:12px;color:#e8c46b;">' +
-          esc(cat) + " (" + arr.length + ')</summary><div style="padding:4px 0 2px 8px;">' +
+        html.push('<details class="fund-group"' + (catIndex < 2 ? " open" : "") +
+          '><summary><span>' + esc(cat) + '</span><b>' + arr.length +
+          '</b></summary><div class="fund-grid">' +
           fundRowsHTML(arr) + "</div></details>");
       });
       html.push('<div style="margin-top:6px;text-align:right;"><button id="stk-fund-brief" style="font-size:12px;padding:2px 8px;">收起速览</button></div>');
@@ -944,7 +1043,10 @@
         var v = groups[g], cells = "";
         if (Array.isArray(v)) {
           cells = v.map(function (it) {
-            return (it && it.name != null) ? techCellsOf(it.name, it.value) : "";
+            if (typeof it === "string") return techCellsOf(it, (data.indicators || {})[it]);
+            return (it && it.name != null)
+              ? techCellsOf(it.name, it.values != null ? it.values : it.value)
+              : "";
           }).join("");
         } else if (v && typeof v === "object") {
           cells = Object.keys(v).map(function (k) { return techCellsOf(k, v[k]); }).join("");
@@ -1282,7 +1384,7 @@
       resetTiming();
       rtStop();          // v6：切换股票自动关闭实时模式并清 interval
       resetLivePanels(); // v6：换股重置 基本面速览 / 官方技术指标 状态
-      loadFundamental(); // v6：基本面速览自动加载（fire-and-forget，内部 fundSeq 守卫，失败静默占位）
+    loadFundamental({ full: true }); // 默认展示完整分类；折叠组避免90项信息同时铺满
     }
     chartBox.innerHTML = loadingHTML("加载 " + code + " 行情…");
     titleEl.innerHTML = esc(code);
@@ -1477,6 +1579,31 @@
               '<div id="stk-ma-readout" style="display:none;flex-wrap:wrap;gap:6px;padding:2px 4px 8px;"></div>' +
               '<div id="stk-chart" style="height:640px;">' + emptyHTML("请在上方搜索并选择标的") + "</div>" +
             "</div>" +
+            '<div class="card" style="padding:12px 14px;">' +
+              '<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px;">' +
+                '<h3 style="margin:0;font-size:15px;">基本面速览</h3>' +
+                '<span style="display:flex;align-items:center;gap:6px;">' +
+                  '<span id="stk-fund-date" style="font-size:11px;color:#5a6675;"></span>' +
+                  '<button id="stk-fund-refresh" title="强制刷新；实时不可用时显示具体原因" style="font-size:12px;padding:3px 10px;">刷新</button>' +
+                "</span>" +
+              "</div>" +
+              '<div id="stk-fund">' + emptyHTML("请先选择标的") + "</div>" +
+            "</div>" +
+            '<div class="card" style="padding:12px 14px;">' +
+              '<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px;">' +
+                '<h3 style="margin:0;font-size:15px;">AI战法顾问</h3>' +
+                '<button id="stk-ai-btn" class="btn-primary" style="font-size:12px;padding:4px 12px;">生成完整分析</button>' +
+              "</div>" +
+              '<div id="stk-ai-messages" style="min-height:180px;max-height:420px;overflow:auto;' +
+                'font-size:13px;line-height:1.7;padding:8px;border:1px solid #263140;border-radius:5px;">' +
+                emptyHTML("可以直接提问，系统会自动附带当前股票的K线、代码和基本面信息") + "</div>" +
+              '<div style="display:flex;gap:8px;margin-top:8px;align-items:flex-end;">' +
+                '<textarea id="stk-ai-input" rows="3" placeholder="例如：这个位置适合追吗？止损应该放在哪里？" ' +
+                  'style="flex:1;resize:vertical;min-height:58px;"></textarea>' +
+                '<button id="stk-ai-send" class="btn-primary" style="height:34px;min-width:72px;">发送</button>' +
+              "</div>" +
+              '<div class="dim" style="font-size:11px;margin-top:5px;">每次对话自动附带当前个股复权K线、股票代码、形态与基本面快照。</div>' +
+            "</div>" +
             '<div class="card" style="padding:10px 12px;">' +
               '<div id="stk-tech-head" style="display:flex;align-items:center;gap:8px;cursor:pointer;user-select:none;">' +
                 '<span id="stk-tech-arrow" style="font-size:12px;color:#8b98a8;">▸</span>' +
@@ -1503,23 +1630,6 @@
             '<div class="card" style="padding:10px 12px;"><h3 style="margin:0 0 6px;font-size:14px;">今日信号</h3><div id="stk-signal">' + emptyHTML("请先选择标的") + "</div></div>" +
             '<div class="card" id="stk-wshf-card" style="padding:10px 12px;display:none;"><h3 style="margin:0 0 6px;font-size:14px;">王绍涵形态</h3><div id="stk-wshf"></div></div>' +
             '<div class="card" id="stk-bbi-main-card" style="padding:10px 12px;display:none;"><h3 style="margin:0 0 6px;font-size:14px;">BBI主图策略</h3><div id="stk-bbi-main"></div></div>' +
-            '<div class="card" style="padding:10px 12px;">' +
-              '<div style="display:flex;align-items:center;justify-content:space-between;gap:6px;margin-bottom:6px;">' +
-                '<h3 style="margin:0;font-size:14px;">AI战法顾问</h3>' +
-                '<button id="stk-ai-btn" class="btn-primary" style="font-size:12px;padding:3px 10px;">指点买卖点</button>' +
-              "</div>" +
-              '<div id="stk-ai" style="font-size:12px;line-height:1.7;">' + emptyHTML("点击按钮，大模型将按王绍涵战法分析当前个股") + "</div>" +
-            "</div>" +
-            '<div class="card" style="padding:10px 12px;">' +
-              '<div style="display:flex;align-items:center;justify-content:space-between;gap:6px;margin-bottom:6px;">' +
-                '<h3 style="margin:0;font-size:14px;">基本面速览</h3>' +
-                '<span style="display:flex;align-items:center;gap:6px;">' +
-                  '<span id="stk-fund-date" style="font-size:11px;color:#5a6675;"></span>' +
-                  '<button id="stk-fund-refresh" title="强制刷新（force=true，绕过当日缓存）" style="font-size:12px;padding:2px 8px;">刷新</button>' +
-                "</span>" +
-              "</div>" +
-              '<div id="stk-fund">' + emptyHTML("请先选择标的") + "</div>" +
-            "</div>" +
             '<div class="card" style="padding:10px 12px;"><h3 style="margin:0 0 6px;font-size:14px;">支撑 / 压力</h3><div id="stk-levels">' + emptyHTML("") + "</div></div>" +
             '<div class="card" style="padding:10px 12px;"><h3 style="margin:0 0 6px;font-size:14px;">缺口</h3><div id="stk-gaps">' + emptyHTML("") + "</div></div>" +
             '<div class="card" style="padding:10px 12px;"><h3 style="margin:0 0 6px;font-size:14px;">量价密集区</h3><div id="stk-vp" style="height:230px;">' + emptyHTML("") + "</div></div>" +
@@ -1548,35 +1658,88 @@
       if (state.techExpanded && !state.techLoaded) loadTechnical(el); // 懒加载：首次展开才请求
     });
 
-    // AI战法顾问（v8 §49）：打包个股快照发给大模型，按王绍涵战法指点买卖点位
-    var aiBtn = el.querySelector("#stk-ai-btn");
-    aiBtn.addEventListener("click", async function () {
+    // AI战法顾问：连续对话；后端每次自动补充当前股票代码、K线与基本面上下文。
+    function renderAiMessages() {
+      var box = el.querySelector("#stk-ai-messages");
+      if (!box) return;
+      if (!state.aiHistory.length) {
+        box.innerHTML = emptyHTML("可以直接提问，系统会自动附带当前股票的K线、代码和基本面信息");
+        return;
+      }
+      box.innerHTML = state.aiHistory.map(function (item) {
+        var user = item.role === "user";
+        return '<div style="display:flex;justify-content:' + (user ? "flex-end" : "flex-start") +
+          ';margin:7px 0;"><div style="max-width:88%;padding:7px 10px;border-radius:7px;' +
+          "word-break:break-word;background:" +
+          (user ? "#17456f;color:#e8f3ff;" : "#1a222d;color:#d8dee6;border:1px solid #2a3543;") +
+          '"' + (user ? ' class="ai-user-message">' : ' class="ai-markdown">') +
+          (user ? esc(item.content) : renderMarkdown(item.content)) + "</div></div>";
+      }).join("");
+      box.scrollTop = box.scrollHeight;
+    }
+
+    async function askAi(question) {
       if (!state.code) { Q.toast("请先选择标的", "info"); return; }
-      var box = el.querySelector("#stk-ai");
+      if (state.aiBusy) return;
       var code = state.code;
+      var text = String(question || "").trim();
+      var shownQuestion = text || "请生成完整的战法分析与买卖点";
+      var prior = state.aiHistory.slice(-8);
+      state.aiHistory.push({ role: "user", content: shownQuestion });
+      renderAiMessages();
+      state.aiBusy = true;
       aiBtn.disabled = true;
+      aiSend.disabled = true;
       aiBtn.textContent = "分析中…";
-      box.innerHTML = loadingHTML("调用大模型分析中，约10-30秒");
       try {
-        var r = await Q.api("/ai/advise", { method: "POST", body: { type: "stock", code: code } });
-        if (!el.isConnected || state.code !== code) return; // 已切换标的
-        if (r && r.ok && r.text) {
-          box.innerHTML = '<div style="white-space:pre-wrap;word-break:break-word;">' + esc(r.text) + "</div>" +
-            '<div class="dim" style="font-size:11px;margin-top:6px;">' +
-            esc(r.model || "") + (r.usage && r.usage.completion ? " · " + r.usage.completion + " tokens" : "") + "</div>";
-        } else {
-          box.innerHTML = emptyHTML((r && r.reason) || "分析失败");
-          if (r && r.reason && r.reason.indexOf("配置") >= 0) {
-            box.innerHTML += '<div style="text-align:center;margin-top:4px;"><a href="#/data" style="font-size:12px;">前往数据管理页配置API Key</a></div>';
+        var r = await Q.api("/ai/advise", {
+          method: "POST",
+          body: {
+            type: "stock",
+            code: code,
+            message: text || null,
+            history: prior
           }
+        });
+        if (!el.isConnected || state.code !== code) return;
+        if (r && r.ok && r.text) {
+          state.aiHistory.push({ role: "assistant", content: r.text });
+        } else {
+          state.aiHistory.push({
+            role: "assistant",
+            content: "分析失败：" + ((r && r.reason) || "未知原因")
+          });
         }
       } catch (e) {
         if (el.isConnected && state.code === code) {
-          box.innerHTML = emptyHTML("请求失败: " + ((e && e.message) || e));
+          state.aiHistory.push({
+            role: "assistant",
+            content: "请求失败：" + ((e && e.message) || e)
+          });
         }
       } finally {
+        state.aiBusy = false;
         aiBtn.disabled = false;
-        aiBtn.textContent = "指点买卖点";
+        aiSend.disabled = false;
+        aiBtn.textContent = "生成完整分析";
+        renderAiMessages();
+      }
+    }
+
+    var aiBtn = el.querySelector("#stk-ai-btn");
+    var aiSend = el.querySelector("#stk-ai-send");
+    var aiInput = el.querySelector("#stk-ai-input");
+    aiBtn.addEventListener("click", function () { askAi(""); });
+    aiSend.addEventListener("click", function () {
+      var value = aiInput.value;
+      if (!value.trim()) return;
+      aiInput.value = "";
+      askAi(value);
+    });
+    aiInput.addEventListener("keydown", function (event) {
+      if (event.key === "Enter" && (event.ctrlKey || event.metaKey)) {
+        event.preventDefault();
+        aiSend.click();
       }
     });
 

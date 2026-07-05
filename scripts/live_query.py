@@ -53,12 +53,28 @@ except Exception:
 sys.stdout = sys.stderr  # SDK/skill 脚本的 print 噪音全部进 stderr
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
-FUND_SKILL_DIR = PROJECT_ROOT / Path(os.environ.get(
-    "AD_FUNDAMENTAL_SKILL_DIR", "skills/ad_fundamental_analysis/scripts"
-))
-TECH_SKILL_DIR = PROJECT_ROOT / Path(os.environ.get(
-    "AD_TECHNICAL_SKILL_DIR", "skills/ad_technical_analysis/scripts"
-))
+
+
+def _resolve_skill_scripts(env_name, skill_name):
+    """Resolve a skill script directory without machine-specific absolute paths."""
+    configured = os.environ.get(env_name)
+    if configured:
+        path = Path(configured).expanduser()
+        return path if path.is_absolute() else PROJECT_ROOT / path
+    candidates = (
+        PROJECT_ROOT / "skills" / skill_name / "scripts",
+        PROJECT_ROOT / ".agents" / "skills" / skill_name / "scripts",
+        Path.home() / ".codex" / "skills" / skill_name / "scripts",
+    )
+    return next((path for path in candidates if path.is_dir()), candidates[0])
+
+
+FUND_SKILL_DIR = _resolve_skill_scripts(
+    "AD_FUNDAMENTAL_SKILL_DIR", "ad_fundamental_analysis"
+)
+TECH_SKILL_DIR = _resolve_skill_scripts(
+    "AD_TECHNICAL_SKILL_DIR", "ad_technical_analysis"
+)
 
 # 基本面类别：中文名 ↔ skill 脚本的英文 key
 FUND_CATEGORY_ALIAS = {

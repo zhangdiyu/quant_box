@@ -369,14 +369,43 @@ def _cache_write(path, obj):
 
 def live_fundamental(code, category=None, force=False):
     """90 项基本面指标（当日缓存）。category 支持中文（估值/盈利能力/...）或英文 key。"""
+    try:
+        codes = data.list_codes("all")
+        matched = codes[codes["code"].astype(str) == str(code)]
+        kind = str(matched.iloc[0].get("type") or "") if len(matched) else ""
+        if kind.lower() == "etf":
+            return {
+                "ok": True,
+                "mode": "fundamental",
+                "code": code,
+                "source": "not_applicable",
+                "not_applicable": True,
+                "categories": {
+                    "ETF说明": [
+                        {
+                            "name": "公司基本面",
+                            "value": "ETF不适用资产负债表、利润表和现金流量表",
+                            "date": "",
+                        },
+                        {
+                            "name": "可分析数据",
+                            "value": "净值/IOPV、基金份额、跟踪指数及成分股基本面",
+                            "date": "",
+                        },
+                    ]
+                },
+                "n_indicators": 2,
+            }
+    except Exception:
+        pass
     cache = _cache_path("fundamental", code, category)
     if not force:
         hit = _cache_read(cache)
-        if hit is not None:
+        if hit is not None and any(hit.get("categories") or {}):
             return hit
         if category:  # 已有当日全量缓存时直接按类别过滤，不再打 API
             full = _cache_read(_cache_path("fundamental", code))
-            if full is not None:
+            if full is not None and any(full.get("categories") or {}):
                 cats = full.get("categories") or {}
                 want_key = _FUND_CATEGORY_ALIAS.get(category, str(category))
                 picked = {name: items for name, items in cats.items()
@@ -387,8 +416,52 @@ def live_fundamental(code, category=None, force=False):
                     out["n_indicators"] = sum(len(v) for v in picked.values())
                     return out
     result = run_live("fundamental", code, category=category)
-    if result.get("ok"):
+    if result.get("ok") and any(result.get("categories") or {}):
         _cache_write(cache, result)
+        return result
+
+    # 银河实时通道被下载进程占用或请求失败时，回退本地PIT财务报表。
+    try:
+        from qsys import fundamental as qfund
+
+        fields = qfund._stock_fields(code)
+        labels = {
+            "net_profit_ttm": "归母净利润TTM",
+            "revenue_ttm": "营业收入TTM",
+            "ocf_ttm": "经营现金流TTM",
+            "equity": "归母净资产",
+            "assets": "总资产",
+            "liab": "总负债",
+            "net_profit_yoy": "净利润同比",
+            "revenue_yoy": "营业收入同比",
+        }
+        items = []
+        for key, label in labels.items():
+            series = fields.get(key)
+            if series is None:
+                continue
+            valid = series.dropna()
+            if len(valid) == 0:
+                continue
+            items.append({
+                "name": label,
+                "value": float(valid.iloc[-1]),
+                "date": str(valid.index[-1].date()),
+            })
+        if items:
+            return {
+                "ok": True,
+                "mode": "fundamental",
+                "code": code,
+                "source": "local_pit",
+                "degraded": True,
+                "live_reason": result.get("reason") or result.get("error"),
+                "as_of": max(item["date"] for item in items),
+                "categories": {"本地财报": items},
+                "n_indicators": len(items),
+            }
+    except Exception:
+        pass
     return result
 
 
@@ -397,9 +470,13 @@ def live_technical(code, days=250, force=False):
     cache = _cache_path("technical", code)
     if not force:
         hit = _cache_read(cache)
-        if hit is not None:
+        if hit is not None and any(hit.get("indicators") or {}):
             return hit
     result = run_live("technical", code, days=days)
-    if result.get("ok"):
+    if result.get("ok") and any(result.get("indicators") or {}):
         _cache_write(cache, result)
+    elif result.get("ok"):
+        result = dict(result)
+        result["ok"] = False
+        result["reason"] = result.get("reason") or "官方技术指标计算返回空结果"
     return result

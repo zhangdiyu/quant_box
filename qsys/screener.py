@@ -16,7 +16,7 @@ data/screener/{date}.json，缓存命中直接返回（force=True 强制重算�
 - oversold_bounce 超跌反弹：昨日RSI14<30 且 今日阳线 且 成交额>1.5倍20日均额
 - limit_up        今日涨停(近似)：涨幅达板别近似阈值 且 收盘=最高
 - broken_limit    炸板(近似)：盘中触及涨停阈值但收盘未封住
-- wshf_pierce     王绍涵·一阳穿多线：前10个交易日内有放量洗盘，今日放量阳线收上全部MA5/10/20/30/60
+- wshf_pierce     王绍涵·一阳穿多线：前30个交易日内有放量洗盘，今日放量阳线收上全部MA5/10/20/30/60
 - wshf_bbi_touch  王绍涵·首踩BBI：穿线站稳后首次回踩BBI未跌穿（主升浪临界，§45/46）
 - wshf_target_hit 王绍涵·核心卖点：穿线后首次触及2×洗盘低点（回本位）
 - bbi_main_520    BBI主图·520启动：重新站上MA5/MA20且位于长期趋势线上方
@@ -63,7 +63,7 @@ _SIGNAL_META = {
     "broken_limit": ("炸板(近似)", "盘中最高触及涨停阈值但收盘未封住(按日线近似判定)"),
     "wshf_pierce": (
         "王绍涵·一阳穿多线",
-        "前10个交易日内必须出现放量洗盘破位，今日阳线放量收上全部MA5/10/20/30/60（形态确立）",
+        "前30个交易日内必须出现放量洗盘破位，今日阳线放量收上全部MA5/10/20/30/60（形态确立）",
     ),
     "wshf_bbi_touch": (
         "王绍涵·核心买点（首踩BBI）",
@@ -268,7 +268,7 @@ def _stock_rows(panel, mask, c_last, r_last, a_last, extras=None):
     return rows, total
 
 
-def _compute(panel, ts):
+def _compute(panel, ts, bbi_trend_filter=False):
     """在 ts 交易日截面上计算全部信号（宽表向量化，只切近 _TAIL 日数据）。"""
     # --- 数据切片（只取尾部窗口，控制内存与耗时） ---
     close = panel.close.loc[:ts].tail(_TAIL)
@@ -388,9 +388,19 @@ def _compute(panel, ts):
     # 事件状态机需要全历史（洗盘→穿线跨度可达数月），不受 _TAIL 截窗限制；
     # wide_events 按 panel 起止缓存，本函数多次调用/与因子共享同一次计算。
     ev = qwshf.wide_events(panel)
+    bbi_ev = qbbi.wide_events(panel)
     ev_dates = ev["stage"].index
     wo_idx_row = ev["woidx"].loc[ts]
     wo_low_row = ev["wolow"].loc[ts]
+    trend_history = bbi_ev["adaptive_long"].loc[:ts]
+    trend_row = trend_history.iloc[-1]
+    trend_prev = (
+        trend_history.iloc[-6]
+        if len(trend_history) >= 6
+        else pd.Series(np.nan, index=trend_row.index)
+    )
+    trend_up = trend_row > trend_prev
+    above_trend = panel.close_adj.loc[ts] > trend_row
 
     def _wshf_extras(mask):
         extras = {}
@@ -405,10 +415,16 @@ def _compute(panel, ts):
                 "washout_date": str(ev_dates[wi].date()) if wi >= 0 else None,
                 "washout_low": _jf(wl_disp, 3),
                 "target_2x": _jf(wl_disp * 2.0, 3) if wl_disp else None,
+                "bbi_trend": _jf(
+                    trend_row.get(c) / float(f), 3
+                ) if f is not None and np.isfinite(f) and f > 0 else None,
+                "bbi_trend_up": bool(trend_up.get(c, False)),
             }
         return extras
 
     wp_mask = ev["pierce"].loc[ts]
+    if bbi_trend_filter:
+        wp_mask = wp_mask & above_trend & trend_up
     wt_mask = ev["touch"].loc[ts]
     target_mask = ev["target_hit"].loc[ts]
     _put("wshf_pierce", wp_mask, _wshf_extras(wp_mask))
@@ -416,7 +432,6 @@ def _compute(panel, ts):
     _put("wshf_target_hit", target_mask, _wshf_extras(target_mask))
 
     # --- 11/12/13. BBI主图策略：520启动 / 趋势回踩 / 超买回落 ---
-    bbi_ev = qbbi.wide_events(panel)
     bbi_value = bbi_ev["bbi"].loc[ts]
     trend_value = bbi_ev["adaptive_long"].loc[ts]
     oscillator = bbi_ev["oscillator"].loc[ts]
@@ -443,6 +458,7 @@ def _compute(panel, ts):
     return {
         "version": _CACHE_VERSION,
         "as_of": str(ts.date()),
+        "filters": {"bbi_trend": bool(bbi_trend_filter)},
         "signals": signals,
         "counts": counts,
     }
@@ -452,13 +468,15 @@ def _compute(panel, ts):
 # 契约入口
 # ---------------------------------------------------------------------------
 
-def scan(date=None, force=False):
+def scan(date=None, force=False, bbi_trend_filter=False):
     """全市场信号扫描。date=None 取 panel 最新交易日。
 
     结果缓存 data/screener/{date}.json；缓存命中直接返回，force=True 重算。
     """
     panel = data.get_panel("stock")
     ts = _resolve_date(panel, date)
+    if bbi_trend_filter:
+        return _compute(panel, ts, bbi_trend_filter=True)
     as_of = str(ts.date())
     cache_path = CACHE_DIR / f"{as_of}.json"
     if cache_path.exists() and not force:

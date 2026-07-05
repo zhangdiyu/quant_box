@@ -655,3 +655,178 @@ button.jn-del:hover { border-color: rgba(226, 80, 76, 0.6); color: #f08a87; }
   opacity: 1;
   visibility: visible;
 }
+
+/* AI顾问 Markdown */
+.ai-user-message { white-space: pre-wrap; }
+.ai-markdown p { margin: 5px 0; }
+.ai-markdown h3,
+.ai-markdown h4,
+.ai-markdown h5,
+.ai-markdown h6 {
+  margin: 12px 0 5px;
+  color: #e8c46b;
+  line-height: 1.35;
+}
+.ai-markdown h3:first-child,
+.ai-markdown h4:first-child { margin-top: 2px; }
+.ai-markdown ul,
+.ai-markdown ol { margin: 5px 0 7px; padding-left: 24px; }
+.ai-markdown li { margin: 3px 0; }
+.ai-markdown strong { color: #f2f5f8; }
+.ai-markdown code {
+  padding: 1px 5px;
+  border-radius: 3px;
+  background: #0e151d;
+  color: #7dd3fc;
+}
+.ai-markdown pre {
+  overflow-x: auto;
+  padding: 9px;
+  border: 1px solid #293646;
+  border-radius: 5px;
+  background: #0e151d;
+}
+.ai-markdown pre code { padding: 0; }
+.ai-markdown blockquote {
+  margin: 7px 0;
+  padding: 5px 9px;
+  border-left: 3px solid #e8c46b;
+  color: #aeb9c6;
+  background: #161e28;
+}
+.ai-markdown hr { border: 0; border-top: 1px solid #2a3543; margin: 10px 0; }
+.ai-md-table-wrap { overflow-x: auto; margin: 8px 0; }
+.ai-md-table-wrap table { width: 100%; border-collapse: collapse; }
+.ai-md-table-wrap th,
+.ai-md-table-wrap td {
+  padding: 5px 7px;
+  border: 1px solid #2a3543;
+  text-align: left;
+}
+.ai-md-table-wrap th { color: #e8c46b; background: #151e28; }
+
+/* =========================================================
+   v3 — institutional research terminal
+   Restrained graphite surfaces, brass hierarchy, square geometry.
+   ========================================================= */
+:root {
+  --bg: #090d12;
+  --bg-card: #10161d;
+  --bg-hover: #151d26;
+  --bg-input: #0b1117;
+  --border: #202a34;
+  --border-strong: #36424e;
+  --text: #e7e3da;
+  --text-dim: #9aa5af;
+  --text-muted: #68747f;
+  --accent: #b7c5d3;
+  --warn: #c7a66a;
+  --radius: 3px;
+  --radius-ctl: 2px;
+  --shadow-card: 0 1px 0 rgba(255,255,255,.018), 0 8px 30px rgba(0,0,0,.12);
+}
+
+body {
+  background:
+    linear-gradient(rgba(255,255,255,.011) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(255,255,255,.009) 1px, transparent 1px),
+    var(--bg);
+  background-size: 48px 48px;
+}
+
+#topbar {
+  background: rgba(11,16,22,.98);
+  border-bottom-color: #28333e;
+  box-shadow: 0 8px 30px rgba(0,0,0,.18);
+}
+#topbar .logo { letter-spacing: .08em; }
+#topbar .logo em {
+  border-radius: 0;
+  background: transparent;
+  border: 1px solid #9c8052;
+  color: #d4b477;
+  box-shadow: none;
+}
+#nav a:hover { background: #111821; }
+#nav a::after { height: 1px; }
+#nav a.active::after { background: #c7a66a; box-shadow: none; }
+
+.card,
+.stat-card {
+  background: linear-gradient(135deg, rgba(255,255,255,.012), transparent 32%), var(--bg-card);
+  border-color: var(--border);
+  box-shadow: var(--shadow-card);
+}
+.card:hover,
+.stat-card:hover { border-color: #303b46; box-shadow: var(--shadow-card); }
+.card-title,
+.card h3 {
+  color: #b8c1ca;
+  letter-spacing: .12em;
+}
+button,
+select,
+input,
+textarea { border-radius: var(--radius-ctl); }
+button { box-shadow: inset 0 1px rgba(255,255,255,.025); }
+
+.fund-group {
+  margin: 7px 0;
+  border: 1px solid #25303a;
+  background: #0d1319;
+}
+.fund-group summary {
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 9px 12px;
+  color: #cbb17e;
+  font-size: 12px;
+  letter-spacing: .06em;
+  list-style: none;
+  border-left: 2px solid #806b45;
+}
+.fund-group summary::-webkit-details-marker { display: none; }
+.fund-group summary::before {
+  content: "+";
+  width: 16px;
+  color: #70808e;
+}
+.fund-group[open] summary::before { content: "−"; }
+.fund-group summary span { flex: 1; }
+.fund-group summary b {
+  min-width: 26px;
+  padding: 1px 5px;
+  border: 1px solid #3a4651;
+  color: #8f9ba6;
+  font-weight: 500;
+  text-align: center;
+}
+.fund-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(235px, 1fr));
+  gap: 0 20px;
+  padding: 5px 12px 10px 30px;
+  border-top: 1px solid #202a33;
+}
+.fund-metric {
+  display: flex;
+  justify-content: space-between;
+  gap: 10px;
+  min-width: 0;
+  padding: 6px 0;
+  border-bottom: 1px dotted #26303a;
+  font-size: 12px;
+}
+.fund-metric-name {
+  overflow: hidden;
+  color: #8f9ba6;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.fund-metric-value {
+  color: #e2ddd2;
+  font-family: "Cascadia Mono", Consolas, monospace;
+  white-space: nowrap;
+}

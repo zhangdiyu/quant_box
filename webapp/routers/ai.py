@@ -77,6 +77,8 @@ async def api_ai_advise(request: Request):
             str(body["type"]).strip(),
             code=(str(body["code"]).strip() if body.get("code") else None),
             date=(str(body["date"]).strip() if body.get("date") else None),
+            message=(str(body["message"]).strip() if body.get("message") else None),
+            history=(body.get("history") if isinstance(body.get("history"), list) else None),
         ))
     except Exception as e:  # noqa: BLE001
         return _err(e)

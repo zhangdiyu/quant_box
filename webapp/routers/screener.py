@@ -21,13 +21,17 @@ router = APIRouter()
 
 @router.get("/api/screener/scan")
 def api_screener_scan(date: Optional[str] = None, force: bool = False,
-                      realtime: bool = False):
+                      realtime: bool = False, bbi_trend_filter: bool = False):
     """全市场信号扫描。date 缺省取 panel 最新交易日。"""
     try:
         result = (
             qscreener.scan_realtime()
             if realtime
-            else qscreener.scan(date=date or None, force=bool(force))
+            else qscreener.scan(
+                date=date or None,
+                force=bool(force),
+                bbi_trend_filter=bool(bbi_trend_filter),
+            )
         )
         return JSONResponse(content=clean_json(result))
     except Exception as e:  # noqa: BLE001 —— 契约要求兜住一切异常返回500

@@ -8,6 +8,24 @@
 (function () {
   'use strict';
 
+  const STORAGE_KEY = 'quant_box_scanner_state_v1';
+
+  function readScannerState() {
+    try {
+      const saved = JSON.parse(sessionStorage.getItem(STORAGE_KEY) || '{}');
+      return saved && typeof saved === 'object' ? saved : {};
+    } catch (e) {
+      return {};
+    }
+  }
+
+  function saveScannerState(patch) {
+    try {
+      const next = Object.assign({}, readScannerState(), patch || {});
+      sessionStorage.setItem(STORAGE_KEY, JSON.stringify(next));
+    } catch (e) { /* 浏览器禁用存储时静默降级 */ }
+  }
+
   // HTML 转义
   function esc(s) {
     return String(s == null ? '' : s)
@@ -109,7 +127,8 @@
 
     const cardBox = body.querySelector('#sc-cards');
     const detail = body.querySelector('#sc-detail');
-    let activeKey = null;
+    const savedActive = readScannerState().activeKey;
+    let activeKey = keys.indexOf(savedActive) >= 0 ? savedActive : null;
 
     function showDetail(key) {
       cardBox.querySelectorAll('.sig-card').forEach(function (c) {
@@ -132,6 +151,7 @@
       const card = ev.target && ev.target.closest ? ev.target.closest('.sig-card') : null;
       if (!card) return;
       activeKey = (activeKey === card.dataset.key) ? null : card.dataset.key;
+      saveScannerState({ activeKey: activeKey });
       showDetail(activeKey);
       if (activeKey && detail.firstElementChild) {
         detail.firstElementChild.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
@@ -146,10 +166,18 @@
     });
 
     // 默认展开第一个有命中的信号
-    const first = keys.find(function (k) {
-      return signals[k] && signals[k].stocks && signals[k].stocks.length;
-    });
-    if (first) { activeKey = first; showDetail(first); }
+    if (activeKey) {
+      showDetail(activeKey);
+    } else {
+      const first = keys.find(function (k) {
+        return signals[k] && signals[k].stocks && signals[k].stocks.length;
+      });
+      if (first) {
+        activeKey = first;
+        saveScannerState({ activeKey: first });
+        showDetail(first);
+      }
+    }
   }
 
   // ---------- 龙虎榜卡片（extras 模块可选，出错静默跳过） ----------
@@ -231,21 +259,14 @@
     }
     if (!el.isConnected) return;
 
+    const saved = readScannerState();
     let initDate = '';
-    if (params && params.date && dates.indexOf(params.date) >= 0) {
+    if (params && /^\d{4}-\d{2}-\d{2}$/.test(params.date || '')) {
       initDate = params.date;
+    } else if (/^\d{4}-\d{2}-\d{2}$/.test(saved.date || '')) {
+      initDate = saved.date;
     } else if (dates.length) {
       initDate = dates[dates.length - 1]; // 默认最新
-    }
-
-    function dateOptions(list, selected) {
-      let opts = '';
-      if (!list.length) opts += '<option value="">最新交易日</option>';
-      list.slice().reverse().forEach(function (dt) {
-        opts += '<option value="' + esc(dt) + '"' +
-          (dt === selected ? ' selected' : '') + '>' + esc(dt) + '</option>';
-      });
-      return opts;
     }
 
     el.innerHTML =
@@ -253,9 +274,13 @@
       '<span class="dim" id="sc-asof"></span></div>' +
       '<div class="card"><div class="form-row">' +
       '<label for="sc-date">信号日期</label>' +
-      '<select id="sc-date">' + dateOptions(dates, initDate) + '</select>' +
+      '<input id="sc-date" type="date" value="' + esc(initDate) + '" ' +
+      'title="可选择任意日期；非交易日自动使用此前最近交易日">' +
       '<label style="display:flex;align-items:center;gap:5px;white-space:nowrap;">' +
       '<input id="sc-realtime" type="checkbox">盘中实时扫描</label>' +
+      '<label style="display:flex;align-items:center;gap:5px;white-space:nowrap;" ' +
+      'title="仅过滤一阳穿多线：收盘位于自适应MA89/144/233上方，且趋势线5日斜率向上">' +
+      '<input id="sc-bbi-trend" type="checkbox">BBI趋势线过滤</label>' +
       '<button id="sc-rescan" class="btn-primary">重新扫描</button>' +
       '<span class="dim" id="sc-hint"></span>' +
       '</div></div>' +
@@ -264,11 +289,16 @@
 
     const sel = el.querySelector('#sc-date');
     const realtime = el.querySelector('#sc-realtime');
+    const bbiTrend = el.querySelector('#sc-bbi-trend');
     const btn = el.querySelector('#sc-rescan');
     const hint = el.querySelector('#sc-hint');
     const asof = el.querySelector('#sc-asof');
     const body = el.querySelector('#sc-body');
     const lhbBox = el.querySelector('#sc-lhb');
+    realtime.checked = !!saved.realtime;
+    bbiTrend.checked = !!saved.bbiTrend;
+    sel.disabled = realtime.checked;
+    bbiTrend.disabled = realtime.checked;
     let busy = false;
 
     async function loadScan(date, force, useRealtime) {
@@ -276,6 +306,7 @@
       busy = true;
       sel.disabled = true;
       realtime.disabled = true;
+      bbiTrend.disabled = true;
       btn.disabled = true;
       if (force || useRealtime) {
         btn.textContent = useRealtime ? '获取盘中行情…' : '扫描中…';
@@ -294,6 +325,7 @@
         if (!useRealtime && date) qs.push('date=' + encodeURIComponent(date));
         if (!useRealtime && force) qs.push('force=true');
         if (useRealtime) qs.push('realtime=true');
+        if (!useRealtime && bbiTrend.checked) qs.push('bbi_trend_filter=true');
         d = await Q.api('/screener/scan' + (qs.length ? '?' + qs.join('&') : ''));
       } catch (e) {
         const msg = (e && e.message) ? e.message : String(e);
@@ -306,6 +338,7 @@
       busy = false;
       sel.disabled = false;
       realtime.disabled = false;
+      bbiTrend.disabled = !!realtime.checked;
       sel.disabled = !!realtime.checked;
       btn.disabled = false;
       btn.textContent = '重新扫描';
@@ -320,23 +353,26 @@
       }
       renderSignals(body, d);
 
-      // force 扫描可能新增缓存日期 → 刷新下拉
-      if (force) {
-        try {
-          const fresh = normDates(await Q.api('/screener/dates'));
-          if (fresh.length && sel.isConnected) {
-            const cur = d.as_of || sel.value;
-            sel.innerHTML = dateOptions(fresh,
-              fresh.indexOf(cur) >= 0 ? cur : fresh[fresh.length - 1]);
-          }
-        } catch (e) { /* 忽略 */ }
+      // 非交易日会解析到此前最近交易日；用实际扫描日期回填并保存。
+      if (!d.realtime && d.as_of && /^\d{4}-\d{2}-\d{2}$/.test(d.as_of)) {
+        sel.value = d.as_of;
+        saveScannerState({ date: d.as_of });
       }
     }
 
-    sel.addEventListener('change', function () { loadScan(sel.value, false, false); });
+    sel.addEventListener('change', function () {
+      saveScannerState({ date: sel.value });
+      loadScan(sel.value, false, false);
+    });
     realtime.addEventListener('change', function () {
       sel.disabled = realtime.checked;
+      bbiTrend.disabled = realtime.checked;
+      saveScannerState({ realtime: realtime.checked, date: sel.value });
       loadScan(realtime.checked ? '' : sel.value, realtime.checked, realtime.checked);
+    });
+    bbiTrend.addEventListener('change', function () {
+      saveScannerState({ bbiTrend: bbiTrend.checked, date: sel.value });
+      loadScan(sel.value, true, false);
     });
     btn.addEventListener('click', function () {
       loadScan(realtime.checked ? '' : sel.value, true, realtime.checked);
@@ -344,7 +380,7 @@
 
     // 扫描结果与龙虎榜并行加载
     loadLhb(lhbBox);
-    await loadScan(initDate, false, false);
+    await loadScan(realtime.checked ? '' : initDate, realtime.checked, realtime.checked);
   }
 
   Q.pages.scanner = { title: '扫描器', mount: mount };

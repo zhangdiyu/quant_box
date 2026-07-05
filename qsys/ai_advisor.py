@@ -35,7 +35,7 @@ STRATEGY_PROMPT = """你是一位深谙A股游资操盘手法的交易顾问，�
 
 【形态五阶段】
 ① 放量破位洗盘：股价放量（≥1.5倍20日均量）跌破前期支撑（前20-30日低点），但15日内快速收复——这是操盘资金的洗盘动作，不是真破位。破位后的最低点是"形态低点"，全形态的生命线。
-② 一阳穿多线：前10个交易日内必须出现放量洗盘破位，随后一根放量大阳线（涨幅≥4%）收盘一举站上所有主要均线（MA5/10/20/30/60）——形态确立，主力开始拉升。
+② 一阳穿多线：前30个交易日内必须出现放量洗盘破位，随后一根放量大阳线（涨幅≥4%）收盘一举站上所有主要均线（MA5/10/20/30/60）——形态确立，主力开始拉升。
 ③ 第一波（回本波）：穿线后第一波通常不回头，操盘资金在快速回本。回本目标位=形态低点×2（业内操盘资金回本的涨幅就是最低点拉翻倍）。第一波未到回本位前的回调不是买点。
 ④ 第一次回踩BBI：第一波后的大调整会砸到BBI线（(MA3+MA6+MA12+MA24)/4）。第一次回踩BBI且收盘守住（≥0.97×BBI）是全战法最关键的买点——之后将起最猛烈的主升浪。
 ⑤ 主升浪与尾声：主升浪后盘整一般杀到30日均线，再开启最后一波，之后形态结束。
@@ -57,7 +57,7 @@ ADVISOR_INSTRUCTIONS = """你将收到当前市场或个股的结构化数据快
 2. 主线板块与值得进观察池的方向
 3. 明日关注清单中哪些符合战法阶段、分别等什么触发条件
 
-通用要求：语言精炼直接，像操盘手复盘笔记；数据不足处明说缺什么，不编造；最后一行固定为：以上为规则化分析，不构成投资建议。"""
+通用要求：使用规范Markdown排版，分节使用二级或三级标题，关键数字加粗，条件使用列表，适合网页直接渲染；不要输出HTML。语言精炼直接，像操盘手复盘笔记；数据不足处明说缺什么，不编造；最后一行固定为：以上为规则化分析，不构成投资建议。"""
 
 # ---------------------------------------------------------------------------
 # 配置存取（data/ai_config.json）
@@ -228,7 +228,7 @@ def _wshf_section(code):
 
 
 def _fundamental_section(code):
-    """live_cache 当日基本面缓存（有缓存才用，不现拉）。"""
+    """优先使用当日银河缓存；没有缓存时回退本地PIT财报。"""
     today = datetime.now().strftime("%Y%m%d")
     cdir = data.DATA_ROOT / "live_cache"
     files = sorted(cdir.glob(f"fundamental_{code}_{today}*.json")) if cdir.is_dir() else []
@@ -242,7 +242,34 @@ def _fundamental_section(code):
         except Exception:
             continue
     if not cats:
-        return ["当日无基本面缓存（未实时拉取），基本面维度暂缺"]
+        try:
+            from qsys import fundamental as qfund
+
+            fields = qfund._stock_fields(code)
+            labels = {
+                "net_profit_ttm": "归母净利润TTM",
+                "revenue_ttm": "营业收入TTM",
+                "ocf_ttm": "经营现金流TTM",
+                "equity": "归母净资产",
+                "assets": "总资产",
+                "liab": "总负债",
+                "net_profit_yoy": "净利润同比",
+                "revenue_yoy": "营收同比",
+            }
+            lines = []
+            for key, label in labels.items():
+                series = fields.get(key)
+                if series is None or len(series.dropna()) == 0:
+                    continue
+                value = float(series.dropna().iloc[-1])
+                date = series.dropna().index[-1].date()
+                display = _pct(value, 1) if key.endswith("_yoy") else _amt(value)
+                lines.append(f"{label} {display}（公告生效日 {date}）")
+            if lines:
+                return ["银河实时基本面未缓存，以下使用本地PIT财报："] + lines
+        except Exception:
+            pass
+        return ["银河实时基本面未缓存，且本地财务报表暂无可用数据"]
     lines = []
     for name, items in cats.items():
         vals = ", ".join(
@@ -527,7 +554,7 @@ def _chat(cfg, messages, timeout=REQUEST_TIMEOUT, extra=None):
     }
 
 
-def advise(ctx_type, code=None, date=None):
+def advise(ctx_type, code=None, date=None, message=None, history=None):
     """AI战法点评。ctx_type: "stock"|"review"。返回结构化 dict，不抛网络异常。"""
     cfg = _load_config()
     if not cfg.get("api_key"):
@@ -547,8 +574,19 @@ def advise(ctx_type, code=None, date=None):
 
     messages = [
         {"role": "system", "content": STRATEGY_PROMPT + "\n\n" + ADVISOR_INSTRUCTIONS},
-        {"role": "user", "content": context},
+        {"role": "user", "content": "以下是系统自动补充的当前数据上下文：\n\n" + context},
     ]
+    for item in (history or [])[-8:]:
+        if not isinstance(item, dict):
+            continue
+        role = str(item.get("role") or "").strip()
+        content = str(item.get("content") or "").strip()
+        if role in ("user", "assistant") and content:
+            messages.append({"role": role, "content": content[:4000]})
+    question = str(message or "").strip()
+    if not question:
+        question = "请根据以上个股K线、股票代码和基本面信息，给出完整的战法分析与买卖点。"
+    messages.append({"role": "user", "content": question[:4000]})
     with _lock:  # 串行防并发烧钱
         result = _chat(cfg, messages)
     result["context_chars"] = len(context)
