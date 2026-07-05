@@ -24,10 +24,58 @@
 """
 
 import argparse
+import json
+import re
 
 import pandas as pd
+from tqdm import tqdm
 
 import ad_common as adc
+
+REQUEST_DIR = adc.OUTPUT_ROOT / "live_requests"
+
+
+def process_priority_kline_requests(base_data, market_data, end_date, logger):
+    """处理 Web 页面提交的缺失K线请求，复用本进程登录，避免账号并发互踢。"""
+    if not REQUEST_DIR.is_dir():
+        return
+    for request_path in list(REQUEST_DIR.glob("*.request.json")):
+        working_path = request_path.with_suffix(".working")
+        try:
+            request_path.replace(working_path)
+        except (FileNotFoundError, OSError):
+            continue
+        error_path = REQUEST_DIR / working_path.name.replace(".request.working", ".error.json")
+        try:
+            payload = json.loads(working_path.read_text(encoding="utf-8"))
+            code = str(payload.get("code") or "").upper().strip()
+            if not re.fullmatch(r"\d{6}\.(SH|SZ|BJ)", code):
+                raise ValueError(f"非法证券代码: {code}")
+            logger.info(f"优先处理页面K线请求: {code}")
+            kline_dict = market_data.query_kline(
+                code_list=[code],
+                begin_date=adc.FULL_HISTORY_START_DATE,
+                end_date=end_date,
+                period=adc.ad.constant.Period.day.value,
+            )
+            frames = adc.build_kline_frames(kline_dict or {}, [code])
+            df = frames.get(code)
+            if df is None or len(df) == 0:
+                raise RuntimeError(f"银河API未返回 {code} K线")
+            factor_df = adc.fetch_backward_factor(base_data, [code], is_local=True)
+            df = adc.attach_factor_column(df, factor_df, code)
+            if not adc.save_parquet(df, adc.KLINE_DIR / f"{code}.parquet"):
+                raise RuntimeError(f"{code} K线落盘失败")
+            error_path.unlink(missing_ok=True)
+            logger.info(f"页面K线请求完成: {code}, {len(df)} 行")
+        except Exception as e:
+            logger.error(f"页面优先K线请求失败: {e}")
+            error_path.write_text(
+                json.dumps({"error": str(e)}, ensure_ascii=False),
+                encoding="utf-8",
+            )
+        finally:
+            working_path.unlink(missing_ok=True)
 
 
 def pull_kline_batch(market_data, batch, end_date, force, logger):
@@ -54,7 +102,7 @@ def pull_kline_batch(market_data, batch, end_date, force, logger):
 
 
 def pull_factor_batch(base_data, batch, logger):
-    factor_df = adc.fetch_backward_factor(base_data, batch, is_local=False)
+    factor_df = adc.fetch_backward_factor(base_data, batch, is_local=True)
     ok = 0
     for code in batch:
         path = adc.KLINE_DIR / f"{code}.parquet"
@@ -76,7 +124,9 @@ def run(only, limit, force, sleep_sec, batch_size):
 
     stock_codes, etf_codes = adc.get_universe(base_data, end_date)
     logger.info(f"股票代码 {len(stock_codes)} 只，ETF代码 {len(etf_codes)} 只")
-    adc.save_code_list(stock_codes, etf_codes)
+    code_names = adc.fetch_code_names(base_data)
+    adc.save_code_list(stock_codes, etf_codes, code_names)
+    logger.info(f"证券简称 {len(code_names)} 条")
 
     stock_set = set(stock_codes)
     codes = []
@@ -90,12 +140,16 @@ def run(only, limit, force, sleep_sec, batch_size):
     batches = list(adc.chunked(codes, batch_size))
     logger.info(f"共 {len(codes)} 只标的，分 {len(batches)} 批，每批 {batch_size} 只")
 
-    for i, batch in enumerate(batches, start=1):
+    pbar = tqdm(batches, desc="全量拉取", unit="批")
+    for i, batch in enumerate(pbar, start=1):
+        process_priority_kline_requests(base_data, market_data, end_date, logger)
+        pbar.set_postfix_str(f"{len(batch)} 只")
         logger.info(f"--- 批次 {i}/{len(batches)}（{len(batch)} 只）---")
         try:
             pull_kline_batch(market_data, batch, end_date, force, logger)
         except Exception as e:
             logger.error(f"K线批次 {i} 失败: {e}")
+        process_priority_kline_requests(base_data, market_data, end_date, logger)
 
         stock_batch = [c for c in batch if c in stock_set]
         if stock_batch:
@@ -108,6 +162,7 @@ def run(only, limit, force, sleep_sec, batch_size):
             pull_factor_batch(base_data, batch, logger)
         except Exception as e:
             logger.error(f"复权因子批次 {i} 失败: {e}")
+        process_priority_kline_requests(base_data, market_data, end_date, logger)
 
         adc.sleep_between_batches(sleep_sec)
 

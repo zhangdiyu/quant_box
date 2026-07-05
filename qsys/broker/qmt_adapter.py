@@ -30,18 +30,18 @@ xtquant 未安装时本模块仍可 import（全部函数调用时抛 RuntimeErr
 
 二、安装 xtquant（二选一，推荐 B）
   A. pip 安装（版本可能与客户端不匹配）：
-       C:\\Users\\Admin\\scoop\\apps\\python\\current\\python.exe -m pip install xtquant
+       python -m pip install xtquant
   B. 使用 QMT 自带版本（官方推荐，保证与客户端匹配）：
      把 QMT 安装目录下的 xtquant 包（一般在
        <QMT安装目录>\\bin.x64\\Lib\\site-packages\\xtquant
      ）整体复制到本机 Python 的 site-packages 目录：
-       C:\\Users\\Admin\\scoop\\apps\\python\\current\\Lib\\site-packages\\
+       当前 Python 环境的 site-packages
      注意：xtquant 仅支持 Windows，且对 Python 版本有要求（常见支持 3.6-3.12，
      本机 Python 3.13 可能不被支持——不支持时需为交易单独装一个兼容版本的 Python）。
 
-三、配置账号（F:\\quant\\data\\broker\\qmt_config.json，UTF-8）：
+三、配置账号（data\\broker\\qmt_config.json，UTF-8）：
   {
-    "mini_path": "C:\\\\国金证券QMT交易端\\\\userdata_mini",   ← QMT安装目录下的 userdata_mini
+    "mini_path": "<QMT安装目录>\\\\userdata_mini",
     "account_id": "你的资金账号",
     "account_type": "STOCK",
     "session_id": 20260703                                    ← 任意正整数，同机多连接需不同
@@ -49,7 +49,7 @@ xtquant 未安装时本模块仍可 import（全部函数调用时抛 RuntimeErr
   该文件含账号信息，勿提交到任何代码仓库。
 
 四、连通性测试（QMT 极简模式已登录的前提下）：
-  cd F:\\quant
+  cd <项目根>
   python -c "from qsys.broker import qmt_adapter as q; q.connect(); print(q.query_asset()); print(q.query_positions()); q.disconnect()"
 
 五、代码口径：本系统代码格式 600519.SH / 000001.SZ / 830799.BJ，与 xtquant 一致，无需转换。
@@ -104,7 +104,7 @@ def load_config():
     if not CONFIG_PATH.exists():
         raise RuntimeError(
             f"缺少配置文件 {CONFIG_PATH}。请创建（UTF-8），内容示例："
-            '{"mini_path": "C:\\\\...QMT...\\\\userdata_mini", '
+            '{"mini_path": "<QMT安装目录>\\\\userdata_mini", '
             '"account_id": "资金账号", "account_type": "STOCK", "session_id": 20260703}'
         )
     try:

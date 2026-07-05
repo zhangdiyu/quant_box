@@ -16,7 +16,9 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-DATA_ROOT = Path(os.environ.get("AD_OUTPUT_DIR", "F:/quant/data"))
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+_data_path = Path(os.environ.get("AD_OUTPUT_DIR", "data"))
+DATA_ROOT = _data_path if _data_path.is_absolute() else PROJECT_ROOT / _data_path
 KLINE_DIR = DATA_ROOT / "kline"
 PANEL_ROOT = DATA_ROOT / "panel"
 NAMES_CSV = DATA_ROOT / "names.csv"
@@ -29,6 +31,60 @@ _FIELD_SOURCE = {
     "volume": "volume", "amount": "amount", "factor": "backward_factor",
 }
 
+# 送转/拆并份额常见倍率。仅在银河复权因子无法消除超过35%的隔夜断层时启用，
+# 并要求按候选倍率修正后的隔夜变化不超过12%，避免把普通涨跌误判为公司行动。
+_CORPORATE_ACTION_RATIOS = np.array(
+    [0.1, 0.2, 0.25, 1 / 3, 0.4, 0.5, 2 / 3, 0.75, 0.8,
+     1.25, 1.5, 2.0, 2.5, 3.0, 4.0, 5.0, 10.0],
+    dtype=float,
+)
+
+
+def effective_backward_factor(df):
+    """银河后复权因子 + 明确拆并份额断层兜底，返回连续有效的因子序列。
+
+    银河因子优先；缺失值双向填充。若复权后仍出现极端隔夜跳变，且能被常见
+    拆并倍率解释，则从该日开始叠加倍率。返回 Series.attrs["inferred_dates"]
+    供诊断使用。
+    """
+    index = df.index
+    raw = (pd.to_numeric(df["backward_factor"], errors="coerce")
+           if "backward_factor" in df.columns
+           else pd.Series(np.nan, index=index))
+    if raw.notna().any():
+        base = raw.ffill().bfill()
+    else:
+        base = pd.Series(1.0, index=index, dtype=float)
+    base = base.replace([np.inf, -np.inf], np.nan).ffill().bfill().fillna(1.0)
+
+    close = pd.to_numeric(df.get("close"), errors="coerce")
+    open_ = pd.to_numeric(df.get("open"), errors="coerce")
+    correction = np.ones(len(df), dtype=float)
+    multiplier = 1.0
+    inferred_dates = []
+    for i in range(1, len(df)):
+        prev = close.iloc[i - 1] * base.iloc[i - 1] * multiplier
+        today = open_.iloc[i] * base.iloc[i] * multiplier
+        correction[i] = multiplier
+        if not (np.isfinite(prev) and prev > 0 and np.isfinite(today) and today > 0):
+            continue
+        gap = today / prev
+        if 0.65 <= gap <= 1.70:
+            continue
+        needed = 1.0 / gap
+        ratio = float(_CORPORATE_ACTION_RATIOS[np.argmin(
+            np.abs(np.log(_CORPORATE_ACTION_RATIOS / needed))
+        )])
+        repaired_gap = gap * ratio
+        if abs(repaired_gap - 1.0) <= 0.12:
+            multiplier *= ratio
+            correction[i] = multiplier
+            inferred_dates.append(str(index[i].date()))
+
+    result = base * pd.Series(correction, index=index)
+    result.attrs["inferred_dates"] = inferred_dates
+    return result
+
 
 def list_codes(kind="all"):
     """标的清单 DataFrame(code, type, name)。name 缺失时为空字符串。"""
@@ -39,7 +95,15 @@ def list_codes(kind="all"):
         df = df[df["type"] == kind]
     if NAMES_CSV.exists():
         names = pd.read_csv(NAMES_CSV, dtype=str)
-        df = df.merge(names, on="code", how="left")
+        names = names[["code", "name"]].drop_duplicates("code", keep="last")
+        df = df.merge(names, on="code", how="left", suffixes=("", "_fallback"))
+        if "name_fallback" in df.columns:
+            if "name" not in df.columns:
+                df["name"] = df["name_fallback"]
+            else:
+                current = df["name"].fillna("").astype(str).str.strip()
+                df["name"] = df["name"].where(current.ne(""), df["name_fallback"])
+            df = df.drop(columns=["name_fallback"])
     if "name" not in df.columns:
         df["name"] = ""
     df["name"] = df["name"].fillna("")
@@ -60,11 +124,13 @@ def load_kline(code, adjust="none", limit=None):
     df = df.sort_index()
     if "backward_factor" not in df.columns:
         df["backward_factor"] = 1.0
-    factor = df["backward_factor"].ffill().fillna(1.0)
+    factor = effective_backward_factor(df)
     if adjust in ("qfq", "hfq"):
         scale = factor / factor.iloc[-1] if adjust == "qfq" else factor
         for col in ("open", "high", "low", "close"):
             df[col] = (df[col] * scale).round(4)
+        df["backward_factor"] = factor
+        df.attrs["inferred_factor_dates"] = factor.attrs.get("inferred_dates", [])
     if limit:
         df = df.iloc[-int(limit):]
     return df.drop(columns=["code"], errors="ignore")
@@ -112,8 +178,11 @@ def build_panel(kind="stock", force=False):
         if df is None or len(df) == 0:
             continue
         df = df[~df.index.duplicated(keep="last")].sort_index()
+        effective_factor = effective_backward_factor(df)
         for field, src in _FIELD_SOURCE.items():
-            if src in df.columns:
+            if field == "factor":
+                collected[field][code] = effective_factor
+            elif src in df.columns:
                 collected[field][code] = df[src]
 
     if not collected["close"]:
@@ -204,7 +273,27 @@ class Panel:
 
     @property
     def factor(self):
-        return self._load("factor")
+        if "factor_effective" not in self._cache:
+            stored = self._load("factor").reindex(
+                index=self.close.index, columns=self.close.columns
+            )
+            filled = stored.ffill().bfill().fillna(1.0)
+            overnight = (self.open * filled).div(
+                (self.close.shift(1) * filled.shift(1)).where(self.close.shift(1) > 0)
+            )
+            suspect_codes = overnight.columns[
+                ((overnight < 0.65) | (overnight > 1.70)).any(axis=0)
+            ]
+            effective = filled.copy()
+            for code in suspect_codes:
+                frame = pd.DataFrame({
+                    "open": self.open[code],
+                    "close": self.close[code],
+                    "backward_factor": stored[code],
+                })
+                effective[code] = effective_backward_factor(frame)
+            self._cache["factor_effective"] = effective.astype(np.float32)
+        return self._cache["factor_effective"]
 
     @property
     def close_adj(self):

@@ -12,6 +12,7 @@
 import json
 import os
 import subprocess
+import sys
 import threading
 import time
 from pathlib import Path
@@ -29,7 +30,7 @@ STATUS_FILE = ROOT / "data" / "pipeline_status.json"
 LOG_DIR = ROOT / "data" / "logs"
 LAUNCH_LOG = LOG_DIR / "pipeline.launch.log"
 
-PYTHON = "C:/Users/Admin/scoop/apps/python/current/python.exe"
+PYTHON = sys.executable
 REQUIRED_ENVS = ("AD_USERNAME", "AD_PASSWORD", "AD_HOST", "AD_PORT")
 
 # 本进程启动的流水线句柄（重入保护）

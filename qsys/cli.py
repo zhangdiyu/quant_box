@@ -16,7 +16,7 @@ import json
 import sys
 from pathlib import Path
 
-# 保证从任意 cwd 运行（python F:/quant/qsys/cli.py ...）时也能 import qsys / webapp
+# 保证直接运行 qsys/cli.py 时也能 import qsys / webapp
 _PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(_PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(_PROJECT_ROOT))
@@ -136,7 +136,7 @@ def cmd_serve(args):
 def _build_parser():
     parser = argparse.ArgumentParser(
         prog="python -m qsys.cli",
-        description="F:/quant A股量化系统命令行工具",
+        description="A股量化系统命令行工具",
     )
     sub = parser.add_subparsers(dest="command", metavar="<command>", required=True)
 

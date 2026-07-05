@@ -22,6 +22,7 @@ import pandas as pd
 from qsys import data
 from qsys import neutralize as qneu
 from qsys import universe as quniv
+from qsys import index_data
 from qsys.factor import compute_factor, load_all_factors
 
 # 回测结果落盘目录
@@ -147,7 +148,7 @@ def _perf_stats(r):
 
 def run_backtest(factor_name, start=None, end=None, quantiles=5, horizon=1,
                  cost_bps=0.0, min_stocks=100, save=True, neutral=None,
-                 universe_filter=True):
+                 universe_filter=True, stock_pool="all"):
     """单因子回测。返回 JSON 安全 dict，字段严格遵守 ARCHITECTURE.md 第5/16/29节。
 
     参数：
@@ -162,6 +163,8 @@ def run_backtest(factor_name, start=None, end=None, quantiles=5, horizon=1,
         universe_filter: True（默认，v4 有意的行为改进）时用 qsys.universe.tradeable_mask
                      把不可交易股（ST/退市标记、次新、停牌/零成交）的因子值置 NaN，
                      使其不进入截面 IC 与分层；params 中记录该开关
+        stock_pool:  "all"=全市场，或指数代码（如000300.SH、000905.SH）；
+                     指数池按历史 in_date/out_date 过滤，避免幸存者偏差
     """
     quantiles = int(quantiles)
     horizon = int(horizon)
@@ -182,6 +185,12 @@ def run_backtest(factor_name, start=None, end=None, quantiles=5, horizon=1,
     universe_filter = bool(universe_filter)
     if universe_filter:
         F = F.where(quniv.tradeable_mask(panel))
+    stock_pool = str(stock_pool or "all").strip()
+    if stock_pool != "all":
+        pool_mask = index_data.constituent_mask(
+            stock_pool, panel.dates, panel.close.columns
+        )
+        F = F.where(pool_mask)
 
     # 区间过滤只作用在因子端；前向收益先在全量日期上算好再对齐，
     # 这样 end 附近的 fwd 仍能用到 end 之后的真实行情
@@ -288,6 +297,11 @@ def run_backtest(factor_name, start=None, end=None, quantiles=5, horizon=1,
             "cost_bps": _f(cost_bps),
             "neutral": list(neutral) if neutral else None,
             "universe_filter": universe_filter,
+            "stock_pool": stock_pool,
+            "stock_pool_name": (
+                "全市场" if stock_pool == "all"
+                else index_data.COMMON_BENCHMARKS.get(stock_pool, stock_pool)
+            ),
         },
         "run_at": now.strftime("%Y-%m-%d %H:%M:%S"),
         "n_days": int(len(dates)),

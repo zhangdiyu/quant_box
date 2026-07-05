@@ -50,7 +50,7 @@ LOG_DIR = DATA_ROOT / "logs"
 STATUS_FILE = DATA_ROOT / "pipeline_status.json"
 UPDATE_LAUNCH_LOG = LOG_DIR / "pipeline_update.launch.log"
 
-PYTHON = sys.executable or "C:/Users/Admin/scoop/apps/python/current/python.exe"
+PYTHON = sys.executable
 REQUIRED_ENVS = ("AD_USERNAME", "AD_PASSWORD", "AD_HOST", "AD_PORT")
 
 # 各信号 key → 中文名（推送摘要用，与 screener 保持一致；缺 key 时原样显示）

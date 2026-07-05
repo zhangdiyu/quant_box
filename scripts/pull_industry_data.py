@@ -22,7 +22,7 @@ AmazingData 同一账号并发登录会互相踢下线，并发运行会把正�
 并在日志中说明，供人工检查后调整候选列名再跑。
 
 用法（cwd 任意）：
-    python F:/quant/scripts/pull_industry_data.py
+    python scripts/pull_industry_data.py
 """
 
 import re
@@ -34,6 +34,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import pandas as pd
+from tqdm import tqdm
 
 import ad_common as adc
 
@@ -255,7 +256,9 @@ def main():
     raw_frames = []
     printed_flag = {"done": False}
     failed = []
-    for i, (icode, iname) in enumerate(industries, start=1):
+    pbar = tqdm(industries, desc="行业拉取", unit="个")
+    for i, (icode, iname) in enumerate(pbar, start=1):
+        pbar.set_postfix_str(iname[:20])
         result = fetch_constituent(info_data, icode, logger)
         df = _to_frame(result)
         if df is None or len(df) == 0:
@@ -265,6 +268,7 @@ def main():
             rows, raw = adapt_constituent_frame(df, icode, iname, logger, printed_flag)
             if rows:
                 all_rows.extend(rows)
+                pbar.set_postfix_str(f"{iname[:16]} {len(rows)}只")
                 logger.info(f"[{i}/{len(industries)}] {icode} {iname}: {len(rows)} 只成分")
             else:
                 raw = raw.copy()

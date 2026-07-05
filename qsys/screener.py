@@ -16,8 +16,12 @@ data/screener/{date}.json，缓存命中直接返回（force=True 强制重算�
 - oversold_bounce 超跌反弹：昨日RSI14<30 且 今日阳线 且 成交额>1.5倍20日均额
 - limit_up        今日涨停(近似)：涨幅达板别近似阈值 且 收盘=最高
 - broken_limit    炸板(近似)：盘中触及涨停阈值但收盘未封住
-- wshf_pierce     王绍涵·一阳穿多线：洗盘确认后40日内放量阳线收上全部MA5/10/20/30/60
+- wshf_pierce     王绍涵·一阳穿多线：前10个交易日内有放量洗盘，今日放量阳线收上全部MA5/10/20/30/60
 - wshf_bbi_touch  王绍涵·首踩BBI：穿线站稳后首次回踩BBI未跌穿（主升浪临界，§45/46）
+- wshf_target_hit 王绍涵·核心卖点：穿线后首次触及2×洗盘低点（回本位）
+- bbi_main_520    BBI主图·520启动：重新站上MA5/MA20且位于长期趋势线上方
+- bbi_main_touch  BBI主图·趋势回踩：多头趋势中回踩BBI后收回
+- bbi_main_sell   BBI主图·超买回落：强弱指标从70上方回落
 
 涨跌停阈值按代码前缀分板别：60/00→0.10、30/68→0.20、8/4开头→0.30
 （近似触发线分别取 9.8% / 19.8% / 29%）。
@@ -26,6 +30,7 @@ data/screener/{date}.json，缓存命中直接返回（force=True 强制重算�
 """
 
 import json
+from datetime import datetime
 from pathlib import Path
 
 import numpy as np
@@ -33,6 +38,7 @@ import pandas as pd
 
 from qsys import data
 from qsys import wshf as qwshf
+from qsys import bbi_main as qbbi
 
 # 缓存目录（模块自行 mkdir）
 CACHE_DIR = data.DATA_ROOT / "screener"
@@ -43,6 +49,7 @@ _TAIL = 160
 _GAP_TAIL = 122
 # 每个信号最多返回的股票数
 _MAX_STOCKS = 80
+_CACHE_VERSION = 5
 
 # 信号中文名与一句话说明（契约要求的 name / desc）
 _SIGNAL_META = {
@@ -54,8 +61,21 @@ _SIGNAL_META = {
     "oversold_bounce": ("超跌反弹", "昨日RSI14<30且今日放量收阳(量>1.5倍20日均额)"),
     "limit_up": ("今日涨停(近似)", "涨幅达板别阈值且收盘=最高价(按日线近似判定)"),
     "broken_limit": ("炸板(近似)", "盘中最高触及涨停阈值但收盘未封住(按日线近似判定)"),
-    "wshf_pierce": ("王绍涵·一阳穿多线", "放量洗盘确认后40日内，今日阳线放量收上全部MA5/10/20/30/60（形态确立）"),
-    "wshf_bbi_touch": ("王绍涵·首踩BBI", "穿线后连续5日站上BBI，今日首次回踩BBI未跌穿（主升浪临界买点）"),
+    "wshf_pierce": (
+        "王绍涵·一阳穿多线",
+        "前10个交易日内必须出现放量洗盘破位，今日阳线放量收上全部MA5/10/20/30/60（形态确立）",
+    ),
+    "wshf_bbi_touch": (
+        "王绍涵·核心买点（首踩BBI）",
+        "一阳穿多线后曾连续至少5日收于BBI上方，今日首次回踩BBI且收盘未有效跌破（主升浪临界买点）",
+    ),
+    "wshf_target_hit": (
+        "王绍涵·核心卖点（回本位）",
+        "一阳穿多线后，今日盘中最高价首次触及2×洗盘低点；每轮形态仅触发一次",
+    ),
+    "bbi_main_520": ("BBI主图·520启动", "股价重新站上MA5和MA20，并保持在自适应长期趋势线上方"),
+    "bbi_main_touch": ("BBI主图·趋势回踩", "多头趋势与活跃度满足条件，今日回踩BBI后收回"),
+    "bbi_main_sell": ("BBI主图·超买回落S", "强弱指标昨日不低于70，今日回落到70以下"),
 }
 
 
@@ -390,10 +410,42 @@ def _compute(panel, ts):
 
     wp_mask = ev["pierce"].loc[ts]
     wt_mask = ev["touch"].loc[ts]
+    target_mask = ev["target_hit"].loc[ts]
     _put("wshf_pierce", wp_mask, _wshf_extras(wp_mask))
     _put("wshf_bbi_touch", wt_mask, _wshf_extras(wt_mask))
+    _put("wshf_target_hit", target_mask, _wshf_extras(target_mask))
 
-    return {"as_of": str(ts.date()), "signals": signals, "counts": counts}
+    # --- 11/12/13. BBI主图策略：520启动 / 趋势回踩 / 超买回落 ---
+    bbi_ev = qbbi.wide_events(panel)
+    bbi_value = bbi_ev["bbi"].loc[ts]
+    trend_value = bbi_ev["adaptive_long"].loc[ts]
+    oscillator = bbi_ev["oscillator"].loc[ts]
+
+    def _bbi_extras(mask):
+        extras = {}
+        for code in mask.index[mask.fillna(False).astype(bool)]:
+            factor_value = f_last.get(code)
+            divisor = factor_value if pd.notna(factor_value) and factor_value > 0 else np.nan
+            extras[code] = {
+                "bbi": _jf(bbi_value.get(code) / divisor, 3),
+                "trend": _jf(trend_value.get(code) / divisor, 3),
+                "oscillator": _jf(oscillator.get(code), 2),
+            }
+        return extras
+
+    start_mask = bbi_ev["start_520"].loc[ts]
+    touch_mask = bbi_ev["bbi_touch"].loc[ts]
+    sell_mask = bbi_ev["sell"].loc[ts]
+    _put("bbi_main_520", start_mask, _bbi_extras(start_mask))
+    _put("bbi_main_touch", touch_mask, _bbi_extras(touch_mask))
+    _put("bbi_main_sell", sell_mask, _bbi_extras(sell_mask))
+
+    return {
+        "version": _CACHE_VERSION,
+        "as_of": str(ts.date()),
+        "signals": signals,
+        "counts": counts,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -411,7 +463,9 @@ def scan(date=None, force=False):
     cache_path = CACHE_DIR / f"{as_of}.json"
     if cache_path.exists() and not force:
         try:
-            return json.loads(cache_path.read_text(encoding="utf-8"))
+            cached = json.loads(cache_path.read_text(encoding="utf-8"))
+            if cached.get("version") == _CACHE_VERSION:
+                return cached
         except Exception:
             pass  # 缓存损坏 → 重算覆盖
 
@@ -424,6 +478,106 @@ def scan(date=None, force=False):
     except Exception:
         pass  # 缓存写失败不影响返回
     return result
+
+
+def scan_realtime():
+    """用银河当前快照临时合成今日K线，只扫描王绍涵核心买/卖点。
+
+    不写日线、不写扫描缓存；结果属于盘中预判，收盘前可能随价格变化而消失。
+    """
+    from qsys import live
+
+    panel = data.get_panel("stock")
+    snapshot = live.live_snapshot(panel.codes)
+    if not snapshot.get("ok"):
+        raise RuntimeError(
+            snapshot.get("error") or snapshot.get("reason") or "银河实时快照获取失败"
+        )
+    rows = snapshot.get("rows") or []
+    if not rows:
+        raise RuntimeError("银河实时快照返回为空，当前可能不是交易时段")
+
+    frame = pd.DataFrame(rows).drop_duplicates("code", keep="last").set_index("code")
+    codes = panel.close.columns
+    frame = frame.reindex(codes)
+    valid_quote = frame["close"].notna() & frame["close"].gt(0)
+    if not bool(valid_quote.any()):
+        raise RuntimeError("银河实时快照没有有效价格")
+
+    today = pd.Timestamp(datetime.now().date())
+    factor_now = panel.factor.iloc[-1].reindex(codes).fillna(1.0)
+
+    def _with_today(history, field, adjusted=False):
+        values = pd.to_numeric(frame[field], errors="coerce")
+        if adjusted:
+            values = values * factor_now
+        values = values.where(valid_quote)
+        result = history.copy()
+        if len(result) and result.index[-1].normalize() == today:
+            result.loc[result.index[-1], valid_quote] = values[valid_quote]
+        else:
+            result.loc[today] = values
+        return result
+
+    close_adj = _with_today(panel.close_adj, "close", adjusted=True)
+    low_adj = _with_today(panel.low * panel.factor, "low", adjusted=True)
+    high_adj = _with_today(panel.high * panel.factor, "high", adjusted=True)
+    volume = _with_today(panel.volume, "volume", adjusted=False)
+
+    detected = qwshf._detect(close_adj, low_adj, high_adj, volume)
+    touch = pd.Series(detected["touch"][-1], index=codes) & valid_quote
+    target = pd.Series(detected["target_hit"][-1], index=codes) & valid_quote
+    washout_low = pd.Series(detected["wolow"][-1], index=codes)
+
+    close_now = pd.to_numeric(frame["close"], errors="coerce")
+    amount_now = pd.to_numeric(frame["amount"], errors="coerce")
+    prev_row = -2 if panel.close.index[-1].normalize() == today and len(panel.close) > 1 else -1
+    prev_close = panel.close.iloc[prev_row].reindex(codes)
+    ret_now = close_now.div(prev_close.where(prev_close > 0)) - 1.0
+
+    def _extras(mask):
+        extras = {}
+        for code in mask.index[mask.fillna(False)]:
+            factor_value = factor_now.get(code)
+            low_value = washout_low.get(code)
+            low_display = (
+                float(low_value) / float(factor_value)
+                if pd.notna(low_value) and pd.notna(factor_value) and factor_value > 0
+                else None
+            )
+            extras[code] = {
+                "washout_low": _jf(low_display, 3),
+                "target_2x": _jf(low_display * 2.0, 3) if low_display else None,
+                "realtime_price": _jf(close_now.get(code), 3),
+            }
+        return extras
+
+    signals, counts = {}, {}
+    for key, mask in (
+        ("wshf_bbi_touch", touch),
+        ("wshf_target_hit", target),
+    ):
+        name, desc = _SIGNAL_META[key]
+        stock_rows, total = _stock_rows(
+            panel, mask, close_now, ret_now, amount_now, _extras(mask)
+        )
+        signals[key] = {
+            "name": name + " · 盘中",
+            "desc": desc + "；当前为盘中预判，需收盘确认",
+            "stocks": stock_rows,
+        }
+        counts[key] = total
+
+    return {
+        "version": _CACHE_VERSION,
+        "as_of": snapshot.get("as_of") or datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "realtime": True,
+        "provisional": True,
+        "quote_count": int(valid_quote.sum()),
+        "signals": signals,
+        "counts": counts,
+        "warning": "盘中信号会随价格、最高/最低价和成交量变化，最终以收盘后扫描为准。",
+    }
 
 
 def list_cached_dates():

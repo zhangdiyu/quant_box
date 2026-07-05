@@ -67,7 +67,20 @@
   function renderSignals(body, d) {
     const signals = (d && d.signals) || {};
     const counts = (d && d.counts) || {};
-    const keys = Object.keys(signals);
+    const wshfOrder = [
+      'wshf_bbi_touch',
+      'wshf_target_hit',
+      'wshf_pierce'
+    ];
+    const keys = Object.keys(signals).sort(function (a, b) {
+      const ai = wshfOrder.indexOf(a);
+      const bi = wshfOrder.indexOf(b);
+      if (ai >= 0 || bi >= 0) {
+        return (ai >= 0 ? ai : wshfOrder.length) -
+          (bi >= 0 ? bi : wshfOrder.length);
+      }
+      return 0;
+    });
 
     if (!keys.length) {
       body.innerHTML = '<div class="card"><div class="dim" style="padding:20px;text-align:center">' +
@@ -241,6 +254,8 @@
       '<div class="card"><div class="form-row">' +
       '<label for="sc-date">信号日期</label>' +
       '<select id="sc-date">' + dateOptions(dates, initDate) + '</select>' +
+      '<label style="display:flex;align-items:center;gap:5px;white-space:nowrap;">' +
+      '<input id="sc-realtime" type="checkbox">盘中实时扫描</label>' +
       '<button id="sc-rescan" class="btn-primary">重新扫描</button>' +
       '<span class="dim" id="sc-hint"></span>' +
       '</div></div>' +
@@ -248,6 +263,7 @@
       '<div id="sc-lhb"></div>';
 
     const sel = el.querySelector('#sc-date');
+    const realtime = el.querySelector('#sc-realtime');
     const btn = el.querySelector('#sc-rescan');
     const hint = el.querySelector('#sc-hint');
     const asof = el.querySelector('#sc-asof');
@@ -255,24 +271,29 @@
     const lhbBox = el.querySelector('#sc-lhb');
     let busy = false;
 
-    async function loadScan(date, force) {
+    async function loadScan(date, force, useRealtime) {
       if (busy) return;
       busy = true;
       sel.disabled = true;
+      realtime.disabled = true;
       btn.disabled = true;
-      if (force) {
-        btn.textContent = '扫描中…';
-        hint.textContent = '正在重新扫描信号，可能需要一些时间，请稍候…';
-        Q.toast('已开始重新扫描，完成后自动刷新', 'info');
+      if (force || useRealtime) {
+        btn.textContent = useRealtime ? '获取盘中行情…' : '扫描中…';
+        hint.textContent = useRealtime
+          ? '正在通过银河API获取全市场当前快照并计算核心买卖点…'
+          : '正在重新扫描信号，可能需要一些时间，请稍候…';
+        Q.toast(useRealtime ? '正在进行盘中实时扫描' : '已开始重新扫描，完成后自动刷新', 'info');
       }
       body.innerHTML = '<div class="loading"><div class="spinner"></div><span>' +
-        (force ? '重新扫描中…' : '加载扫描结果…') + '</span></div>';
+        (useRealtime ? '盘中实时扫描中…' : (force ? '重新扫描中…' : '加载扫描结果…')) +
+        '</span></div>';
 
       let d = null;
       try {
         const qs = [];
-        if (date) qs.push('date=' + encodeURIComponent(date));
-        if (force) qs.push('force=true');
+        if (!useRealtime && date) qs.push('date=' + encodeURIComponent(date));
+        if (!useRealtime && force) qs.push('force=true');
+        if (useRealtime) qs.push('realtime=true');
         d = await Q.api('/screener/scan' + (qs.length ? '?' + qs.join('&') : ''));
       } catch (e) {
         const msg = (e && e.message) ? e.message : String(e);
@@ -284,12 +305,19 @@
       }
       busy = false;
       sel.disabled = false;
+      realtime.disabled = false;
+      sel.disabled = !!realtime.checked;
       btn.disabled = false;
       btn.textContent = '重新扫描';
       hint.textContent = '';
       if (!d || !body.isConnected) return;
 
-      asof.textContent = d.as_of ? ('截至 ' + d.as_of) : '';
+      asof.textContent = d.as_of
+        ? ((d.realtime ? '盘中预判 · ' : '截至 ') + d.as_of)
+        : '';
+      if (d.realtime && d.warning) {
+        hint.textContent = d.warning;
+      }
       renderSignals(body, d);
 
       // force 扫描可能新增缓存日期 → 刷新下拉
@@ -305,12 +333,18 @@
       }
     }
 
-    sel.addEventListener('change', function () { loadScan(sel.value, false); });
-    btn.addEventListener('click', function () { loadScan(sel.value, true); });
+    sel.addEventListener('change', function () { loadScan(sel.value, false, false); });
+    realtime.addEventListener('change', function () {
+      sel.disabled = realtime.checked;
+      loadScan(realtime.checked ? '' : sel.value, realtime.checked, realtime.checked);
+    });
+    btn.addEventListener('click', function () {
+      loadScan(realtime.checked ? '' : sel.value, true, realtime.checked);
+    });
 
     // 扫描结果与龙虎榜并行加载
     loadLhb(lhbBox);
-    await loadScan(initDate, false);
+    await loadScan(initDate, false, false);
   }
 
   Q.pages.scanner = { title: '扫描器', mount: mount };

@@ -19,7 +19,7 @@
 日志：data/logs/pull_dividend.log
 
 用法（cwd 任意）：
-    python F:/quant/scripts/pull_dividend.py [--include-bj]
+    python scripts/pull_dividend.py [--include-bj]
 """
 
 import argparse

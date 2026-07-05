@@ -17,8 +17,8 @@ AmazingData 全量行情/财务数据抓取 - 公共模块
 
 环境变量：
     AD_USERNAME / AD_PASSWORD / AD_HOST / AD_PORT   AmazingData 登录凭证（必需）
-    AD_OUTPUT_DIR   最终数据输出目录，默认 F:/quant/data
-    AD_LOCAL_CACHE  AmazingData SDK 自身的本地缓存目录（hdf5），默认 F:/quant/ad_cache
+    AD_OUTPUT_DIR   最终数据输出目录，默认 <项目根>/data
+    AD_LOCAL_CACHE  AmazingData SDK 自身的本地缓存目录（hdf5），默认 <项目根>/ad_cache
 """
 
 import logging
@@ -35,8 +35,11 @@ import AmazingData as ad
 BATCH_SIZE = 200
 FULL_HISTORY_START_DATE = 20130101
 
-OUTPUT_ROOT = Path(os.environ.get("AD_OUTPUT_DIR", "F:/quant/data"))
-LOCAL_CACHE = os.environ.get("AD_LOCAL_CACHE", "F:/quant/ad_cache") + "//"
+_PROJECT_ROOT = Path(__file__).resolve().parent.parent
+_output_path = Path(os.environ.get("AD_OUTPUT_DIR", "data"))
+OUTPUT_ROOT = _output_path if _output_path.is_absolute() else _PROJECT_ROOT / _output_path
+_cache_path = Path(os.environ.get("AD_LOCAL_CACHE", "ad_cache"))
+LOCAL_CACHE = str(_cache_path if _cache_path.is_absolute() else _PROJECT_ROOT / _cache_path) + "//"
 
 KLINE_DIR = OUTPUT_ROOT / "kline"
 BALANCE_DIR = OUTPUT_ROOT / "balance_sheet"
@@ -113,10 +116,56 @@ def get_universe(base_data, end_date, start_date=FULL_HISTORY_START_DATE):
     return sorted(set(stock_codes)), sorted(set(etf_codes))
 
 
-def save_code_list(stock_codes, etf_codes):
-    rows = [(c, "stock") for c in stock_codes] + [(c, "etf") for c in etf_codes]
-    pd.DataFrame(rows, columns=["code", "type"]).to_csv(
-        OUTPUT_ROOT / "code_list.csv", index=False, encoding="utf-8-sig"
+def fetch_code_names(base_data):
+    """从银河每日证券信息提取当前股票和ETF简称，返回 {code: name}。"""
+    names = {}
+    for security_type in ("EXTRA_STOCK_A", "EXTRA_ETF"):
+        try:
+            info = base_data.get_code_info(security_type=security_type)
+        except Exception:
+            continue
+        if info is None or len(info) == 0:
+            continue
+        df = info.copy()
+        code_col = next(
+            (c for c in ("code", "market_code", "MARKET_CODE", "wind_code")
+             if c in df.columns),
+            None,
+        )
+        symbol_col = next(
+            (c for c in ("symbol", "name", "security_name", "SECURITY_NAME")
+             if c in df.columns),
+            None,
+        )
+        if symbol_col is None:
+            continue
+        codes = df[code_col].astype(str) if code_col else df.index.astype(str)
+        for code, name in zip(codes, df[symbol_col]):
+            code = str(code).upper().strip()
+            name = "" if pd.isna(name) else str(name).strip()
+            if code and name:
+                names[code] = name
+    return names
+
+
+def save_code_list(stock_codes, etf_codes, names=None):
+    """保存代码和简称；新接口缺名时保留旧文件中的名称。"""
+    names = dict(names or {})
+    path = OUTPUT_ROOT / "code_list.csv"
+    if path.exists():
+        try:
+            old = pd.read_csv(path, dtype=str)
+            if "name" in old.columns:
+                for row in old[["code", "name"]].dropna().itertuples(index=False):
+                    names.setdefault(str(row.code), str(row.name))
+        except Exception:
+            pass
+    rows = (
+        [(c, "stock", names.get(c, "")) for c in stock_codes]
+        + [(c, "etf", names.get(c, "")) for c in etf_codes]
+    )
+    pd.DataFrame(rows, columns=["code", "type", "name"]).to_csv(
+        path, index=False, encoding="utf-8-sig"
     )
 
 

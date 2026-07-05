@@ -18,11 +18,15 @@
   var SIG_NEUTRAL = "#8b98a8"; // 中性
 
   // v7 王绍涵形态（契约§45/46）：主图标记与卡片阶段badge配色
-  var WSHF_MARK = { washout: "#2fa8a8", pierce: "#d08a3f", bbi_touch: "#e8c46b" }; // 洗/穿/踩
+  var WSHF_MARK = {
+    washout: "#2fa8a8", pierce: "#d08a3f", bbi_touch: "#e8c46b",
+    target_hit: "#f59e0b"
+  }; // 洗/穿/踩/倍
   var WSHF_TARGET = "#e8c46b";  // 回本位(2×低点) 金色虚线
   var WSHF_FLOOR = "#8b98a8";   // 形态低点 灰色虚线
   var WSHF_STAGE_COLOR = { 0: "#5a6675", 1: "#2fa8a8", 2: "#2fa8a8", 3: "#e8c46b", 4: "#e05555", 5: "#d08a3f" };
   var WSHF_INVALID_COLOR = "#a55bd8"; // 失效 紫
+  var BBI_MAIN_MARK = { start_520: "#e05555", bbi_touch: "#e8c46b", sell: "#35b47e" };
 
   // §24 统一 TIP 文案（择时 stats 卡片 .q-tip 用，与 factor.js/portfolio.js 同一份）
   var TIP = {
@@ -136,12 +140,21 @@
 
   // ---------- 主图 option 构建 ----------
 
-  function buildOption(kline, analysis, trades, signal, wshfRep) {
+  function buildOption(kline, analysis, trades, signal, wshfRep, bbiRep) {
     var dates = kline.dates || [];
     var ohlc = kline.ohlc || [];
     var inds = kline.indicators || {};
     // API 给的是 [open, high, low, close]，ECharts candlestick 需要 [open, close, low, high]
     var candles = ohlc.map(function (a) { return [a[0], a[3], a[2], a[1]]; });
+    var finitePrices = [];
+    ohlc.forEach(function (a) {
+      (a || []).forEach(function (v) { if (v != null && isFinite(v)) finitePrices.push(Number(v)); });
+    });
+    var pMin = finitePrices.length ? Math.min.apply(null, finitePrices) : NaN;
+    var pMax = finitePrices.length ? Math.max.apply(null, finitePrices) : NaN;
+    var pMid = isFinite(pMin) && isFinite(pMax) ? (pMin + pMax) / 2 : NaN;
+    // 货币ETF等锚定价格品种：真实波幅只有万分之几，蜡烛实体肉眼不可见。
+    var isFlatPrice = isFinite(pMid) && pMid > 0 && (pMax - pMin) / pMid < 0.005;
     var volData = (kline.volume || []).map(function (v, i) {
       var up = ohlc[i] && ohlc[i][3] >= ohlc[i][0];
       return { value: v, itemStyle: { color: up ? UP : DOWN } };
@@ -200,18 +213,52 @@
     // ---- 支撑/压力 markLine + 未回补缺口 markArea ----
     var markLineData = [], markAreaData = [];
     if (analysis && analysis.levels) {
-      var mk = function (l, color) {
+      var compactLevels = function (items, side) {
+        var valid = (items || []).filter(function (l) {
+          return l && Number.isFinite(Number(l.price));
+        }).map(function (l) {
+          return Object.assign({}, l, { price: Number(l.price), merged: 1 });
+        }).sort(function (a, b) { return a.price - b.price; });
+        var clusters = [];
+        valid.forEach(function (level) {
+          var last = clusters[clusters.length - 1];
+          var tolerance = Math.max(Math.abs(level.price) * 0.006, 0.0001);
+          if (last && Math.abs(level.price - last.price) <= tolerance) {
+            var total = last.merged + 1;
+            last.price = (last.price * last.merged + level.price) / total;
+            last.merged = total;
+            if (!last.label && level.label) last.label = level.label;
+          } else {
+            clusters.push(level);
+          }
+        });
+        var close = ohlc.length && ohlc[ohlc.length - 1] ? Number(ohlc[ohlc.length - 1][3]) : 0;
+        clusters.sort(function (a, b) {
+          var strengthDiff = (Number(b.strength) || b.merged) - (Number(a.strength) || a.merged);
+          if (strengthDiff) return strengthDiff;
+          return Math.abs(a.price - close) - Math.abs(b.price - close);
+        });
+        return clusters.slice(0, 3).sort(function (a, b) {
+          return side === "support" ? b.price - a.price : a.price - b.price;
+        });
+      };
+      var mk = function (l, color, shortName) {
+        var source = l.label || KIND_CN[l.kind] || l.kind || shortName;
+        var suffix = l.merged > 1 ? " ×" + l.merged : "";
         return {
           yAxis: l.price, symbol: "none",
-          lineStyle: { color: color, type: "dashed", width: 1 },
+          lineStyle: { color: color, type: "dashed", width: l.merged > 1 ? 1.5 : 1, opacity: 0.82 },
           label: {
             show: true, position: "insideEndTop", color: color, fontSize: 10,
-            formatter: n2(l.price) + " " + (l.label || KIND_CN[l.kind] || l.kind || "")
+            backgroundColor: "rgba(15,20,25,0.82)", padding: [2, 4], borderRadius: 2,
+            formatter: shortName + " " + n2(l.price) + suffix + (source ? " · " + source : "")
           }
         };
       };
-      (analysis.levels.supports || []).forEach(function (l) { markLineData.push(mk(l, SUP_COLOR)); });
-      (analysis.levels.resistances || []).forEach(function (l) { markLineData.push(mk(l, RES_COLOR)); });
+      compactLevels(analysis.levels.supports, "support")
+        .forEach(function (l) { markLineData.push(mk(l, SUP_COLOR, "撑")); });
+      compactLevels(analysis.levels.resistances, "resistance")
+        .forEach(function (l) { markLineData.push(mk(l, RES_COLOR, "压")); });
     }
     if (analysis && analysis.gaps && dates.length) {
       analysis.gaps.forEach(function (g) {
@@ -249,7 +296,7 @@
 
     // ---- v7 王绍涵形态标注（契约§46）：洗/穿/踩 圆点文字 + 回本位/形态低点虚线 ----
     // circle+文字，与交易日志 pin、信号 B/S 箭头视觉区分；wshfRep 为 null 时静默跳过
-    if (wshfRep && wshfRep.markers && wshfRep.markers.length && dates.length) {
+    if (!isFlatPrice && wshfRep && wshfRep.markers && wshfRep.markers.length && dates.length) {
       var wIdx = {};
       dates.forEach(function (d, i) { wIdx[d] = i; });
       wshfRep.markers.forEach(function (m) {
@@ -282,10 +329,31 @@
       });
     }
 
+    if (!isFlatPrice && bbiRep && bbiRep.markers && bbiRep.markers.length && dates.length) {
+      var bmIdx = {};
+      dates.forEach(function (d, i) { bmIdx[d] = i; });
+      bbiRep.markers.forEach(function (m) {
+        if (!m || m.price == null || bmIdx[m.date] === undefined) return;
+        var isSell = m.kind === "sell";
+        markPointData.push({
+          coord: [m.date, m.price],
+          symbol: isSell ? "triangle" : "diamond",
+          symbolRotate: isSell ? 180 : 0,
+          symbolSize: m.kind === "start_520" ? 24 : 20,
+          itemStyle: { color: BBI_MAIN_MARK[m.kind] || SIG_NEUTRAL, borderColor: "#0f1419", borderWidth: 1 },
+          label: {
+            show: true, position: "inside",
+            color: m.kind === "bbi_touch" ? "#1a2129" : "#fff",
+            fontSize: 9, formatter: m.label || ""
+          }
+        });
+      });
+    }
+
     // ---- 个股信号 B/S 箭头（v3 第22节）：arrow symbol，与交易日志 pin 视觉区分 ----
     // 买=红色向上箭头标在当日 low 下方；卖=绿色向下箭头标在当日 high 上方
     var sigBuyPts = [], sigSellPts = [];
-    if (state.showSignals && signal && signal.history_markers && signal.history_markers.length && dates.length) {
+    if (!isFlatPrice && state.showSignals && signal && signal.history_markers && signal.history_markers.length && dates.length) {
       var sigIdx = {};
       dates.forEach(function (d, i) { sigIdx[d] = i; });
       signal.history_markers.forEach(function (m) {
@@ -293,18 +361,22 @@
         var bar = ohlc[sigIdx[m.date]];
         if (!bar) return;
         if (m.side === "buy") {
-          sigBuyPts.push({ value: [m.date, bar[2] * 0.99], score: m.score, px: m.price });
+          sigBuyPts.push({ value: [m.date, bar[2]], score: m.score, px: m.price });
         } else {
-          sigSellPts.push({ value: [m.date, bar[1] * 1.01], score: m.score, px: m.price });
+          sigSellPts.push({ value: [m.date, bar[1]], score: m.score, px: m.price });
         }
       });
     }
 
     // ---- 系列 ----
+    var legendNames = [];
     var series = [{
       name: "K线", type: "candlestick", data: candles,
       xAxisIndex: 0, yAxisIndex: 0,
-      itemStyle: { color: UP, color0: DOWN, borderColor: UP, borderColor0: DOWN },
+      itemStyle: {
+        color: UP, color0: DOWN, borderColor: UP, borderColor0: DOWN,
+        borderWidth: isFlatPrice ? 2 : 1, opacity: isFlatPrice ? 0.55 : 1
+      },
       markLine: markLineData.length ? { silent: true, symbol: "none", data: markLineData } : undefined,
       markArea: markAreaData.length ? { silent: true, data: markAreaData } : undefined,
       markPoint: markPointData.length ? { silent: true, z: 10, data: markPointData } : undefined
@@ -312,43 +384,79 @@
     if (sigBuyPts.length) {
       series.push({
         name: "信号B", type: "scatter", xAxisIndex: 0, yAxisIndex: 0, z: 9,
-        symbol: "arrow", symbolSize: 11, itemStyle: { color: SIG_BUY },
+        symbol: "arrow", symbolSize: 11, symbolOffset: [0, 8], itemStyle: { color: SIG_BUY },
         data: sigBuyPts
       });
     }
     if (sigSellPts.length) {
       series.push({
         name: "信号S", type: "scatter", xAxisIndex: 0, yAxisIndex: 0, z: 9,
-        symbol: "arrow", symbolRotate: 180, symbolSize: 11, itemStyle: { color: SIG_SELL },
+        symbol: "arrow", symbolRotate: 180, symbolSize: 11, symbolOffset: [0, -8], itemStyle: { color: SIG_SELL },
         data: sigSellPts
       });
     }
-    var legendNames = [];
-
-    function addLine(name, data, color, gridIndex, width, dashed) {
+    if (isFlatPrice) {
+      series.push({
+        name: "收盘走势", type: "line",
+        data: ohlc.map(function (a) { return a ? a[3] : null; }),
+        xAxisIndex: 0, yAxisIndex: 0, symbol: "circle", symbolSize: 4,
+        showSymbol: true, z: 8,
+        lineStyle: { color: "#7dd3fc", width: 3 },
+        areaStyle: { color: "rgba(125,211,252,0.13)" },
+        itemStyle: { color: "#e0f2fe", borderColor: "#0284c7", borderWidth: 1 }
+      });
+      legendNames.push("收盘走势");
+    }
+    function addLine(name, data, color, gridIndex, width, lineType) {
       if (!data) return;
       series.push({
         name: name, type: "line", data: data, symbol: "none",
         xAxisIndex: gridIndex, yAxisIndex: gridIndex,
-        lineStyle: { width: width || 1, color: color, type: dashed ? "dashed" : "solid" },
-        itemStyle: { color: color }, z: 3
+        lineStyle: {
+          width: width || 1.8, color: color, type: lineType || "solid",
+          shadowColor: "rgba(0,0,0,0.45)", shadowBlur: gridIndex === 0 ? 2 : 0
+        },
+        emphasis: { lineStyle: { width: (width || 1.8) + 1.5 } },
+        itemStyle: { color: color }, z: 5
       });
       if (gridIndex === 0) legendNames.push(name);
     }
 
     // 主图叠加线：MA / BBI / BOLL
     if (state.selected.ma) {
-      var maColors = ["#e8c46b", "#5bb1e8", "#c77bd8", "#6bd0a8", "#e88a5b"];
+      var maStyle = {
+        MA5: { color: "#ffd54f", width: 2.8, type: "solid" },
+        MA10: { color: "#42a5f5", width: 2.5, type: "dashed" },
+        MA20: { color: "#ce7bea", width: 2.4, type: "dotted" },
+        MA60: { color: "#34d399", width: 2.5, type: "solid" }
+      };
+      var fallbackColors = ["#ffd54f", "#42a5f5", "#ce7bea", "#34d399", "#ff8a65"];
       var mi = 0;
       Object.keys(inds).filter(function (k) { return /^MA\d+$/.test(k); })
         .sort(function (a, b) { return parseInt(a.slice(2), 10) - parseInt(b.slice(2), 10); })
-        .forEach(function (k) { addLine(k, inds[k], maColors[mi++ % maColors.length], 0); });
+        .forEach(function (k) {
+          var st = maStyle[k] || { color: fallbackColors[mi++ % fallbackColors.length], width: 2, type: "solid" };
+          addLine(k, inds[k], st.color, 0, st.width, st.type);
+        });
     }
-    if (state.selected.bbi) addLine("BBI", inds.BBI, "#f0f0f0", 0);
+    if (state.selected.bbi) addLine("BBI", inds.BBI, "#f5f7fa", 0, 2.8, "solid");
+    if (bbiRep && bbiRep.lines && bbiRep.lines.dates) {
+      var bbiDateIndex = {};
+      bbiRep.lines.dates.forEach(function (date, index) { bbiDateIndex[date] = index; });
+      var alignStrategyLine = function (key) {
+        var values = bbiRep.lines[key] || [];
+        return dates.map(function (date) {
+          var index = bbiDateIndex[date];
+          return index === undefined ? null : values[index];
+        });
+      };
+      addLine("策略BBI", alignStrategyLine("bbi"), "#ff8a65", 0, 3, "solid");
+      addLine("BBI趋势线", alignStrategyLine("adaptive_long"), "#22d3ee", 0, 2.2, "dashed");
+    }
     if (state.selected.boll) {
-      addLine("MID", inds.MID, "#c77bd8", 0);
-      addLine("UPPER", inds.UPPER, "#8b98a8", 0, 1, true);
-      addLine("LOWER", inds.LOWER, "#8b98a8", 0, 1, true);
+      addLine("MID", inds.MID, "#c77bd8", 0, 2, "solid");
+      addLine("UPPER", inds.UPPER, "#8b98a8", 0, 1.5, "dashed");
+      addLine("LOWER", inds.LOWER, "#8b98a8", 0, 1.5, "dashed");
     }
 
     // 成交量副图（涨红跌绿）
@@ -382,7 +490,19 @@
 
     return {
       animation: false,
-      legend: { top: 4, left: 64, data: legendNames, textStyle: { color: "#8b98a8" }, itemWidth: 14 },
+      legend: {
+        top: 3, left: 64, data: legendNames, selectedMode: true,
+        itemWidth: 28, itemHeight: 4, itemGap: 16, padding: [5, 9],
+        backgroundColor: "rgba(12,18,24,0.72)", borderRadius: 5,
+        textStyle: { color: "#d8dee6", fontSize: 12, fontWeight: "bold" },
+        formatter: function (name) {
+          var labels = {
+            MA5: "MA5 短线", MA10: "MA10", MA20: "MA20 中线",
+            MA60: "MA60 趋势", BBI: "BBI 多空", "收盘走势": "收盘走势（低波动增强）"
+          };
+          return labels[name] || name;
+        }
+      },
       tooltip: {
         trigger: "axis",
         axisPointer: { type: "cross" },
@@ -526,6 +646,36 @@
     if (rep.advice_note) {
       html.push('<div style="margin-top:6px;padding-top:6px;border-top:1px solid #232c38;font-size:11px;color:#8b98a8;">' + esc(rep.advice_note) + "</div>");
     }
+    html.push('<div style="margin-top:4px;font-size:11px;color:#5a6675;">' + esc(rep.disclaimer || "") + "</div>");
+    card.style.display = "";
+    box.innerHTML = html.join("");
+  }
+
+  function renderBbiMain(rep) {
+    var card = state.root.querySelector("#stk-bbi-main-card");
+    var box = state.root.querySelector("#stk-bbi-main");
+    if (!card || !box) return;
+    if (!rep || !rep.latest_signal_name) {
+      card.style.display = "none";
+      box.innerHTML = "";
+      return;
+    }
+    var v = rep.values || {}, c = rep.counts || {};
+    var kind = rep.latest_signal || "none";
+    var color = BBI_MAIN_MARK[kind] || "#5a6675";
+    var fg = kind === "bbi_touch" ? "#1a2129" : "#fff";
+    var html = [];
+    html.push('<div style="display:flex;align-items:center;gap:8px;margin-bottom:6px;flex-wrap:wrap;">' +
+      '<span style="padding:3px 10px;border-radius:4px;font-size:14px;font-weight:bold;background:' + color +
+      ';color:' + fg + ';">' + esc(rep.latest_signal_name) + "</span>" +
+      '<span style="color:#8b98a8;font-size:11px;">' + esc(rep.as_of || "") + "</span></div>");
+    html.push('<div style="font-size:12px;display:grid;grid-template-columns:1fr 1fr;gap:4px 10px;">' +
+      "<span>收盘 <b>" + n2(v.close) + "</b></span><span>BBI <b>" + n2(v.bbi) + "</b></span>" +
+      "<span>MA89 <b>" + n2(v.ma89) + "</b></span><span>MA144 <b>" + n2(v.ma144) + "</b></span>" +
+      "<span>波动强弱 <b>" + n2(v.oscillator) + "</b></span></div>");
+    html.push('<div style="margin-top:6px;font-size:11px;color:#8b98a8;">近窗信号：520启动 ' +
+      (c.start_520 || 0) + " 次 · BBI回踩 " + (c.bbi_touch || 0) + " 次 · 卖点 " + (c.sell || 0) + " 次</div>");
+    html.push('<div style="margin-top:6px;font-size:11px;color:#8b98a8;">' + esc(rep.description || "") + "</div>");
     html.push('<div style="margin-top:4px;font-size:11px;color:#5a6675;">' + esc(rep.disclaimer || "") + "</div>");
     card.style.display = "";
     box.innerHTML = html.join("");
@@ -1081,6 +1231,36 @@
     });
   }
 
+  function renderMaReadout(kline) {
+    var box = state.root && state.root.querySelector("#stk-ma-readout");
+    if (!box) return;
+    var inds = (kline && kline.indicators) || {};
+    var ohlc = (kline && kline.ohlc) || [];
+    var lastClose = ohlc.length ? Number(ohlc[ohlc.length - 1][3]) : NaN;
+    var defs = [
+      { key: "MA5", label: "短线", color: "#ffd54f", type: "实线" },
+      { key: "MA10", label: "短中", color: "#42a5f5", type: "虚线" },
+      { key: "MA20", label: "中线", color: "#ce7bea", type: "点线" },
+      { key: "MA60", label: "趋势", color: "#34d399", type: "实线" }
+    ];
+    var cards = defs.map(function (d) {
+      var arr = inds[d.key] || [];
+      var value = arr.length ? Number(arr[arr.length - 1]) : NaN;
+      var prev = arr.length > 1 ? Number(arr[arr.length - 2]) : NaN;
+      if (!isFinite(value)) return "";
+      var arrow = !isFinite(prev) ? "→" : (value > prev ? "↑" : (value < prev ? "↓" : "→"));
+      var pos = isFinite(lastClose) ? (lastClose >= value ? "价在线上" : "价在线下") : "";
+      return '<div style="display:flex;align-items:center;gap:6px;padding:4px 9px;border:1px solid ' +
+        d.color + '55;border-radius:5px;background:' + d.color + '10;font-size:12px;">' +
+        '<span style="width:24px;border-top:3px ' + (d.type === "点线" ? "dotted" : (d.type === "虚线" ? "dashed" : "solid")) +
+        " " + d.color + ';"></span><b style="color:' + d.color + ';">' + d.key + " " + d.label + "</b>" +
+        '<span style="color:#d8dee6;">' + n2(value, 3) + " " + arrow + "</span>" +
+        '<span style="color:' + (pos === "价在线上" ? UP : DOWN) + ';">' + pos + "</span></div>";
+    }).filter(Boolean);
+    box.style.display = cards.length ? "flex" : "none";
+    box.innerHTML = cards.join("");
+  }
+
   // ---------- 数据加载 ----------
 
   function selectedIndicatorParam() {
@@ -1110,8 +1290,10 @@
     if (sigBox) sigBox.innerHTML = loadingHTML("信号计算中…");
     var wshfCard = root.querySelector("#stk-wshf-card"); // v7：加载期间先隐藏，响应到达再渲染
     if (wshfCard) wshfCard.style.display = "none";
+    var bbiCard = root.querySelector("#stk-bbi-main-card");
+    if (bbiCard) bbiCard.style.display = "none";
 
-    var kline = null, analysis = null, klineErr = null, trades = null, signal = null, wshfRep = null;
+    var kline = null, analysis = null, klineErr = null, trades = null, signal = null, wshfRep = null, bbiRep = null;
     // 交易日志买卖点（v2 第18节）：并行请求，失败静默忽略（不影响K线渲染）
     var tradesPromise = Q.api("/journal/trades?code=" + encodeURIComponent(code))
       .then(function (r) { return Array.isArray(r) ? r : null; })
@@ -1123,6 +1305,9 @@
     // 王绍涵形态（v7 §46）：并行请求，失败/无数据 → 卡片静默隐藏
     var wshfPromise = Q.api("/wshf/" + encodeURIComponent(code) + "?lookback=500")
       .then(function (r) { return (r && r.stage !== undefined) ? r : null; })
+      .catch(function () { return null; });
+    var bbiPromise = Q.api("/bbi-main/" + encodeURIComponent(code) + "?lookback=500")
+      .then(function (r) { return (r && r.latest_signal_name) ? r : null; })
       .catch(function () { return null; });
     try {
       kline = await Q.api("/kline/" + encodeURIComponent(code) +
@@ -1141,6 +1326,7 @@
     trades = await tradesPromise; // 已在上方并行发起，失败已兜底为 null
     signal = await signalPromise; // 失败已兜底为 null（信号卡片降级显示）
     wshfRep = await wshfPromise;  // 失败已兜底为 null（王绍涵卡片静默隐藏）
+    bbiRep = await bbiPromise;
     if (seq !== state.loadSeq || !root.isConnected) return; // 已被更新的请求取代
 
     if (klineErr) {
@@ -1149,13 +1335,16 @@
       renderSide(null);
       renderSignal(signal);
       renderWshf(wshfRep);
+      renderBbiMain(bbiRep);
       return;
     }
     if (!kline || !kline.dates || !kline.dates.length) {
+      renderMaReadout(null);
       chartBox.innerHTML = emptyHTML("该标的暂无K线数据（可能尚未拉取）");
       renderSide(analysis);
       renderSignal(signal);
       renderWshf(wshfRep);
+      renderBbiMain(bbiRep);
       return;
     }
 
@@ -1169,13 +1358,15 @@
       t += " &nbsp;<b>" + n2(oh[0][3]) + "</b>";
     }
     titleEl.innerHTML = t;
+    renderMaReadout(kline);
 
     chartBox.innerHTML = "";
-    state.lastData = { kline: kline, analysis: analysis, trades: trades, signal: signal, wshf: wshfRep };
-    state.mainChart = Q.chart(chartBox, buildOption(kline, analysis, trades, signal, wshfRep));
+    state.lastData = { kline: kline, analysis: analysis, trades: trades, signal: signal, wshf: wshfRep, bbi: bbiRep };
+    state.mainChart = Q.chart(chartBox, buildOption(kline, analysis, trades, signal, wshfRep, bbiRep));
     renderSide(analysis);
     renderSignal(signal);
     renderWshf(wshfRep);
+    renderBbiMain(bbiRep);
   }
 
   // ---------- 搜索下拉 ----------
@@ -1262,7 +1453,7 @@
       '<div class="stock-page">' +
         '<div class="card" style="display:flex;flex-wrap:wrap;gap:14px;align-items:center;padding:10px 14px;margin-bottom:12px;">' +
           '<div style="position:relative;">' +
-            '<input id="stk-search" placeholder="代码 / 名称搜索" autocomplete="off" style="width:220px;">' +
+            '<input id="stk-search" placeholder="代码 / 名称 / 拼音首字母" autocomplete="off" style="width:240px;">' +
             '<div id="stk-dropdown" style="display:none;position:absolute;top:100%;left:0;right:0;z-index:100;' +
               'max-height:320px;overflow:auto;background:#1a2129;border:1px solid #2a3340;border-radius:4px;"></div>' +
           "</div>" +
@@ -1283,6 +1474,7 @@
         '<div style="display:flex;gap:12px;align-items:flex-start;flex-wrap:wrap;">' +
           '<div style="flex:1 1 620px;min-width:0;display:flex;flex-direction:column;gap:12px;">' +
             '<div class="card" style="padding:8px;">' +
+              '<div id="stk-ma-readout" style="display:none;flex-wrap:wrap;gap:6px;padding:2px 4px 8px;"></div>' +
               '<div id="stk-chart" style="height:640px;">' + emptyHTML("请在上方搜索并选择标的") + "</div>" +
             "</div>" +
             '<div class="card" style="padding:10px 12px;">' +
@@ -1310,6 +1502,7 @@
           '<div style="width:300px;flex:0 0 300px;display:flex;flex-direction:column;gap:12px;">' +
             '<div class="card" style="padding:10px 12px;"><h3 style="margin:0 0 6px;font-size:14px;">今日信号</h3><div id="stk-signal">' + emptyHTML("请先选择标的") + "</div></div>" +
             '<div class="card" id="stk-wshf-card" style="padding:10px 12px;display:none;"><h3 style="margin:0 0 6px;font-size:14px;">王绍涵形态</h3><div id="stk-wshf"></div></div>' +
+            '<div class="card" id="stk-bbi-main-card" style="padding:10px 12px;display:none;"><h3 style="margin:0 0 6px;font-size:14px;">BBI主图策略</h3><div id="stk-bbi-main"></div></div>' +
             '<div class="card" style="padding:10px 12px;">' +
               '<div style="display:flex;align-items:center;justify-content:space-between;gap:6px;margin-bottom:6px;">' +
                 '<h3 style="margin:0;font-size:14px;">AI战法顾问</h3>' +
@@ -1393,7 +1586,7 @@
       state.showSignals = sigToggle.checked;
       if (state.mainChart && state.lastData) {
         var d = state.lastData;
-        state.mainChart.setOption(buildOption(d.kline, d.analysis, d.trades, d.signal, d.wshf), true);
+        state.mainChart.setOption(buildOption(d.kline, d.analysis, d.trades, d.signal, d.wshf, d.bbi), true);
       }
     });
 

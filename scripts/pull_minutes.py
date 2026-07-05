@@ -14,8 +14,8 @@
 日志：data/logs/pull_minutes.log
 
 用法（cwd 任意）：
-    python F:/quant/scripts/pull_minutes.py --code 600519.SH --days 30 --period 5m
-    python F:/quant/scripts/pull_minutes.py --code 600519.SH,000001.SZ --period 1m
+    python scripts/pull_minutes.py --code 600519.SH --days 30 --period 5m
+    python scripts/pull_minutes.py --code 600519.SH,000001.SZ --period 1m
 
 参数：
     --code    必填，标的代码，逗号分隔可多只

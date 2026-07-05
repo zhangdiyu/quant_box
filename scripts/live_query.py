@@ -16,6 +16,8 @@ SDK 登录/查询打印的所有噪音都进 stderr，最后经保留的真实 s
         的 run_analysis（sys.path 注入后 import，捕获其打印的 JSON 转结构化）；
         复用失败降级 subprocess 跑原脚本 + 解析文本（兜底 raw 字段）。
         → {"ok":true,"mode":"fundamental","code":..,"categories":{类别名:[{name,value,date}...]}}
+    --mode snapshot --codes-file data/live_requests/xxx.json
+        批量当前快照 → {"ok":true,"mode":"snapshot","rows":[...]}
     --mode technical --code X [--days 250]
         同法复用 run_technical_analysis.py 的 56 指标
         → {"ok":true,"mode":"technical","code":..,"indicators":{指标名:{子字段:值}},
@@ -50,8 +52,13 @@ except Exception:
     pass
 sys.stdout = sys.stderr  # SDK/skill 脚本的 print 噪音全部进 stderr
 
-FUND_SKILL_DIR = Path("C:/Users/Admin/.claude/skills/ad_fundamental_analysis/scripts")
-TECH_SKILL_DIR = Path("C:/Users/Admin/.claude/skills/ad_technical_analysis/scripts")
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+FUND_SKILL_DIR = PROJECT_ROOT / Path(os.environ.get(
+    "AD_FUNDAMENTAL_SKILL_DIR", "skills/ad_fundamental_analysis/scripts"
+))
+TECH_SKILL_DIR = PROJECT_ROOT / Path(os.environ.get(
+    "AD_TECHNICAL_SKILL_DIR", "skills/ad_technical_analysis/scripts"
+))
 
 # 基本面类别：中文名 ↔ skill 脚本的英文 key
 FUND_CATEGORY_ALIAS = {
@@ -194,6 +201,57 @@ def do_kline(code, days):
         except Exception as e:
             print(f"[live_query] 当日快照合成失败(忽略): {e}", file=sys.stderr)
     return {"ok": True, "mode": "kline", "code": code, "rows": rows, "rt_bar": rt_bar}
+
+
+def do_snapshot(codes_file):
+    """单次登录批量获取全市场最新快照，仅返回实时扫描需要的字段。"""
+    import pandas as pd
+
+    path = Path(codes_file)
+    codes = json.loads(path.read_text(encoding="utf-8"))
+    codes = [str(code).upper().strip() for code in codes if code]
+    if not codes:
+        return {"ok": False, "error": "实时快照代码列表为空"}
+    ad = _login()
+    base = ad.BaseData()
+    market = ad.MarketData(base.get_calendar())
+    today = int(datetime.now().strftime("%Y%m%d"))
+    rows = []
+    # 控制单次请求大小；同一登录会话内串行查询，不会互踢。
+    for start in range(0, len(codes), 500):
+        batch = codes[start:start + 500]
+        result = market.query_snapshot(
+            code_list=batch, begin_date=today, end_date=today
+        ) or {}
+        for code in batch:
+            frame = result.get(code)
+            if frame is None or len(frame) == 0:
+                continue
+            item = frame.iloc[-1]
+            last = pd.to_numeric(item.get("last"), errors="coerce")
+            if not pd.notna(last) or float(last) <= 0:
+                continue
+
+            def number(name, default=None):
+                value = pd.to_numeric(item.get(name), errors="coerce")
+                return float(value) if pd.notna(value) else default
+
+            rows.append({
+                "code": code,
+                "open": number("open", float(last)),
+                "high": number("high", float(last)),
+                "low": number("low", float(last)),
+                "close": float(last),
+                "volume": number("volume"),
+                "amount": number("amount"),
+            })
+    return {
+        "ok": True,
+        "mode": "snapshot",
+        "as_of": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "rows": rows,
+        "requested": len(codes),
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -343,8 +401,11 @@ def do_technical(code, days, begin=None, end=None):
 
 def main():
     parser = argparse.ArgumentParser(description="AmazingData 实时小查询子进程")
-    parser.add_argument("--mode", required=True, choices=["kline", "fundamental", "technical"])
-    parser.add_argument("--code", required=True, help="如 600519.SH")
+    parser.add_argument("--mode", required=True,
+                        choices=["kline", "snapshot", "fundamental", "technical"])
+    parser.add_argument("--code", required=False, help="如 600519.SH")
+    parser.add_argument("--codes-file", required=False,
+                        help="snapshot模式的代码JSON文件")
     parser.add_argument("--days", type=int, default=None,
                         help="kline: 近N交易日(默认30)；technical: 指标窗口(默认250)")
     parser.add_argument("--category", type=str, default=None, help="fundamental 类别(中文或英文key)")
@@ -357,8 +418,16 @@ def main():
     try:
         _check_env()
         if args.mode == "kline":
+            if not args.code:
+                raise ValueError("kline模式缺少 --code")
             result = do_kline(args.code, args.days or 30)
+        elif args.mode == "snapshot":
+            if not args.codes_file:
+                raise ValueError("snapshot模式缺少 --codes-file")
+            result = do_snapshot(args.codes_file)
         elif args.mode == "fundamental":
+            if not args.code:
+                raise ValueError("fundamental模式缺少 --code")
             begin = args.begin or 20200101
             end = args.end or int(datetime.now().strftime("%Y%m%d"))
             result = do_fundamental(args.code, args.category, begin, end)

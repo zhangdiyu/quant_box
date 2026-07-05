@@ -3,7 +3,7 @@
     注册/卸载 Windows 计划任务 QuantDailyPipeline（每日自动化流水线）。
 
 .DESCRIPTION
-    注册一个计划任务：周一至周五 17:00 运行 F:\quant\scripts\daily_pipeline.py
+    注册一个计划任务：周一至周五 17:00 运行同目录的 daily_pipeline.py
     （行情增量更新 → 重建Panel → 信号扫描 → 每日复盘 → 质量巡检 → 推送摘要）。
 
     本脚本供用户【手动运行】，运行时才执行 schtasks 注册，不会被其他模块自动调用。
@@ -20,7 +20,7 @@
     未设置 AD_* 时流水线第一步会失败，但后续步骤（重建panel/扫描/复盘等）仍会
     基于现有本地数据继续执行。
 
-    推送配置（可选）：把 F:\quant\data\notify_config.example.json 复制为
+    推送配置（可选）：把 ..\data\notify_config.example.json 复制为
     notify_config.json 并填入钉钉/企微/飞书 webhook 或 SMTP；不配置则静默跳过。
 
 .PARAMETER Remove
@@ -30,9 +30,9 @@
     每日触发时间，默认 17:00。
 
 .EXAMPLE
-    powershell -ExecutionPolicy Bypass -File F:\quant\scripts\setup_schedule.ps1
-    powershell -ExecutionPolicy Bypass -File F:\quant\scripts\setup_schedule.ps1 -Time 18:30
-    powershell -ExecutionPolicy Bypass -File F:\quant\scripts\setup_schedule.ps1 -Remove
+    powershell -ExecutionPolicy Bypass -File scripts\setup_schedule.ps1
+    powershell -ExecutionPolicy Bypass -File scripts\setup_schedule.ps1 -Time 18:30
+    powershell -ExecutionPolicy Bypass -File scripts\setup_schedule.ps1 -Remove
 #>
 
 param(
@@ -41,8 +41,8 @@ param(
 )
 
 $TaskName = "QuantDailyPipeline"
-$Python   = "C:\Users\Admin\scoop\apps\python\current\python.exe"
-$Script   = "F:\quant\scripts\daily_pipeline.py"
+$Python   = (Get-Command python -ErrorAction Stop).Source
+$Script   = Join-Path $PSScriptRoot "daily_pipeline.py"
 
 if ($Remove) {
     Write-Host "正在卸载计划任务 $TaskName ..."
@@ -55,9 +55,6 @@ if ($Remove) {
     exit $LASTEXITCODE
 }
 
-if (-not (Test-Path $Python)) {
-    Write-Warning "未找到 Python 解释器：$Python（请修改脚本顶部 `$Python 变量）"
-}
 if (-not (Test-Path $Script)) {
     Write-Warning "未找到流水线脚本：$Script"
 }

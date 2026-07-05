@@ -25,18 +25,33 @@ from fastapi import APIRouter, Body
 from fastapi.responses import JSONResponse
 
 from qsys.backtest import run_backtest
+from qsys import data
 from webapp.jsonutil import clean_json
 
 router = APIRouter()
 
 # 回测/敏感性矩阵计算较重，全局串行防并发重算
 _LOCK = threading.Lock()
+PANEL_REQUIRED = "该功能需要完整Panel；服务仍可使用个股查询，请在数据下载完成后重建Panel"
+
+
+def _panel_ready():
+    meta = data.panel_meta("stock")
+    panel_dir = data.PANEL_ROOT / "stock"
+    return bool(meta) and all(
+        (panel_dir / f"{field}.parquet").exists() for field in data.PANEL_FIELDS
+    )
 
 
 @router.post("/api/backtest")
 def backtest(body: dict = Body(...)):
     """v1 POST /api/backtest 的中性化增强版（字段兼容，新增可选 neutral）。"""
     try:
+        if not _panel_ready():
+            return JSONResponse(
+                status_code=503,
+                content={"error": PANEL_REQUIRED, "code": "PANEL_REQUIRED"},
+            )
         body = body or {}
         factor = body.get("factor")
         if not factor:
@@ -51,6 +66,7 @@ def backtest(body: dict = Body(...)):
                 horizon=int(body.get("horizon") or 1),
                 cost_bps=float(body.get("cost_bps") or 0.0),
                 neutral=neutral,
+                stock_pool=body.get("stock_pool") or "all",
             )
         return clean_json(result)
     except Exception as e:
@@ -60,6 +76,11 @@ def backtest(body: dict = Body(...)):
 @router.post("/api/backtest/sensitivity")
 def sensitivity(body: dict = Body(...)):
     try:
+        if not _panel_ready():
+            return JSONResponse(
+                status_code=503,
+                content={"error": PANEL_REQUIRED, "code": "PANEL_REQUIRED"},
+            )
         body = body or {}
         factor = body.get("factor")
         if not factor:
@@ -85,6 +106,7 @@ def sensitivity(body: dict = Body(...)):
                             min_stocks=100,
                             save=False,
                             neutral=neutral,
+                            stock_pool=body.get("stock_pool") or "all",
                         )
                         cache[key] = r
                     ls = (r.get("quantile_stats") or {}).get("long_short") or {}

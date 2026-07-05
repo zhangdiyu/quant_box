@@ -11,7 +11,9 @@ from pathlib import Path
 
 import pandas as pd
 
-DATA_ROOT = Path(os.environ.get("AD_OUTPUT_DIR", "F:/quant/data"))
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+_data_path = Path(os.environ.get("AD_OUTPUT_DIR", "data"))
+DATA_ROOT = _data_path if _data_path.is_absolute() else PROJECT_ROOT / _data_path
 EXTRAS_DIR = DATA_ROOT / "extras"
 
 _FILES = {

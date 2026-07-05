@@ -622,6 +622,43 @@
       '</div></div>';
   }
 
+  function sectionFactors(d) {
+    var snap = d.factor_snapshot || {};
+    var adj = d.adjustment_factor || {};
+    var items = snap.items || [];
+    var errors = snap.errors || [];
+    if (!items.length) {
+      return '<div class="card"><div class="card-title">全部量化因子</div>' +
+        emptyBox('暂无因子快照' + (errors.length ? '（' + errors.length + ' 个计算失败）' : '')) +
+        '</div>';
+    }
+    var rows = items.map(function (f) {
+      var fmtStocks = function (xs) {
+        return (xs || []).map(function (x) {
+          return '<span class="clickable" data-code="' + esc(x.code) + '">' +
+            esc(x.name || x.code) + ' ' + Q.fmt.num(x.value) + '</span>';
+        }).join('、') || '-';
+      };
+      return '<tr><td style="text-align:left"><a href="#/factor?factor=' +
+        encodeURIComponent(f.name) + '">' + esc(f.name) + '</a></td>' +
+        '<td>' + esc(f.category || '-') + '</td><td>' + esc(f.coverage || 0) + '</td>' +
+        '<td>' + Q.fmt.num(f.mean) + '</td><td>' + Q.fmt.num(f.std) + '</td>' +
+        '<td style="text-align:left;font-size:11px">' + fmtStocks(f.top) + '</td>' +
+        '<td style="text-align:left;font-size:11px">' + fmtStocks(f.bottom) + '</td></tr>';
+    }).join('');
+    return '<div class="card"><div class="dim" style="font-size:12px;margin-bottom:7px;">银河后复权因子覆盖 ' +
+      esc(adj.covered == null ? '-' : adj.covered) + ' / ' +
+      esc(adj.total == null ? '-' : adj.total) +
+      (adj.coverage_ratio == null ? '' : '（' + (Number(adj.coverage_ratio) * 100).toFixed(1) + '%）') +
+      ' · ' + esc(adj.price_basis || '') + '</div><details><summary style="cursor:pointer;font-weight:bold">' +
+      '全部量化因子快照（' + esc(snap.count || items.length) + '）' +
+      (errors.length ? '<span class="dim"> · 失败 ' + errors.length + '</span>' : '') +
+      '<span class="dim" style="font-weight:normal">　点击因子名进入回测</span></summary>' +
+      '<div style="overflow:auto;max-height:560px;margin-top:8px"><table><thead><tr>' +
+      '<th>因子</th><th>类别</th><th>覆盖</th><th>均值</th><th>标准差</th><th>Top 3</th><th>Bottom 3</th>' +
+      '</tr></thead><tbody>' + rows + '</tbody></table></div></details></div>';
+  }
+
   /* ------------------------------------------------------
      组装 + 交互
      ------------------------------------------------------ */
@@ -635,6 +672,7 @@
       safeSection(function () { return sectionMainLines(d); }, '主线板块') +
       safeSection(function () { return sectionLadderLhb(d); }, '梯队/龙虎榜') +
       safeSection(function () { return sectionStyleMargin(d); }, '风格/两融') +
+      safeSection(function () { return sectionFactors(d); }, '量化因子') +
       safeSection(function () { return sectionWatch(d); }, '明日关注');
 
     // 图表（各自独立降级）

@@ -1,4 +1,4 @@
-# F:\quant — A股本地量化系统
+# A股本地量化系统
 
 纯本地、只读数据的 A股量化研究系统：行情浏览 + 技术分析 + 因子回测 + 板块强度 + 数据管理。
 数据由 scripts/ 下的拉数脚本落盘为 parquet，Web/CLI 系统只读本地文件，不做任何网络登录。
@@ -51,18 +51,18 @@
 ## 启动方式
 
 ```bash
-cd /f/quant
-"/c/Users/Admin/scoop/apps/python/current/python.exe" -m qsys.cli serve
+cd <项目根>
+python -m qsys.cli serve
 # 可选参数: --port 8088 --host 0.0.0.0
 ```
 
 打开 http://localhost:8088 （自动跳转到 `/static/index.html`，默认 `#/overview`）。
-运行 CLI / server 时 cwd 必须是项目根 `F:\quant`。
+运行 CLI / server 时 cwd 必须是项目根。
 
 首次使用前需先构建宽表缓存：
 
 ```bash
-"/c/Users/Admin/scoop/apps/python/current/python.exe" -m qsys.cli build-panel
+python -m qsys.cli build-panel
 ```
 
 ## 五个页面
@@ -86,7 +86,7 @@ cd /f/quant
 | 行业数据 | `python scripts/pull_industry_data.py` | 拉行业指数与成分到 data/industry/。**必须等全量拉取结束后运行**（同账号并发登录会互踢）。缺失时板块页自动降级为代码前缀板块 |
 | 重建panel | `python -m qsys.cli build-panel --force` | 把 kline/*.parquet 合成 data/panel/stock/ 宽表缓存（float32）并刷新 names.csv；或在数据管理页点「重建Panel」 |
 
-以上 `python` 均指 `C:/Users/Admin/scoop/apps/python/current/python.exe`。
+以上命令使用当前环境中的 `python`。
 全量拉取可能仍在进行中：系统所有模块都容忍部分数据（缺失/损坏文件自动跳过）。
 
 ## 开发与测试
@@ -95,10 +95,10 @@ pytest 测试套件位于 `tests/`（契约见 ARCHITECTURE.md 第35节），只
 不依赖网络、不写 `data/` 目录、可重复运行：
 
 ```bash
-cd /f/quant
-"/c/Users/Admin/scoop/apps/python/current/python.exe" -m pip install pytest   # 首次
-"/c/Users/Admin/scoop/apps/python/current/python.exe" -m pytest -q            # 全量运行
-"/c/Users/Admin/scoop/apps/python/current/python.exe" -m pytest tests/test_indicators.py -q  # 单文件
+cd <项目根>
+python -m pip install pytest
+python -m pytest -q
+python -m pytest tests/test_indicators.py -q
 ```
 
 | 文件 | 被测模块 | 覆盖点 |
@@ -118,7 +118,7 @@ cd /f/quant
 ## 目录结构
 
 ```
-F:\quant\
+<项目根>\
 ├── ARCHITECTURE.md            # 架构契约（唯一标准）
 ├── README.md                  # 本文件
 ├── requirements.txt

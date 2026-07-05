@@ -71,6 +71,11 @@ def _sig_bbi(df, params, code):
     return _to_signal(_cross_up(df["close"], b), _cross_dn(df["close"], b))
 
 
+def _sig_bbi_main(df, params, code):
+    from qsys import bbi_main
+    return bbi_main.signal_series(df)
+
+
 def _sig_dual_ma(df, params, code):
     fast = max(1, int(params.get("fast", 5)))
     slow = max(2, int(params.get("slow", 20)))
@@ -144,6 +149,11 @@ _STRATEGIES = {
     "bbi": {
         "name": "BBI多空线", "func": _sig_bbi,
         "desc": "收盘上穿BBI买入，下穿卖出", "params_schema": [],
+    },
+    "bbi_main": {
+        "name": "BBI主图策略", "func": _sig_bbi_main,
+        "desc": "520启动或趋势回踩BBI买入；超买指标下穿70卖出",
+        "params_schema": [],
     },
     "dual_ma": {
         "name": "双均线", "func": _sig_dual_ma,

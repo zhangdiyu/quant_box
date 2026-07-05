@@ -8,9 +8,9 @@
 (function () {
   'use strict';
 
-  const PY_CMD = '"C:\\Users\\Admin\\scoop\\apps\\python\\current\\python.exe" scripts/pull_industry_data.py';
+  const PY_CMD = 'python scripts/pull_industry_data.py';
   // 计划任务安装命令（一行 powershell，用户手动运行）
-  const SCHEDULE_CMD = 'powershell -ExecutionPolicy Bypass -File F:\\quant\\scripts\\setup_schedule.ps1';
+  const SCHEDULE_CMD = 'powershell -ExecutionPolicy Bypass -File scripts\\setup_schedule.ps1';
   // 流水线步骤 key → 中文名
   const PIPE_STEP_LABELS = {
     update_daily: '行情更新', build_panel: '重建Panel', screener: '信号扫描',

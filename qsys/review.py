@@ -33,13 +33,14 @@ import numpy as np
 import pandas as pd
 
 from qsys import data
+from qsys import factor as qfactor
 from qsys import sector as qsector
 
 # 缓存目录（模块自行 mkdir）
 CACHE_DIR = data.DATA_ROOT / "review"
 
 # 结果结构版本：缓存中 schema != _SCHEMA 视为过期
-_SCHEMA = 2
+_SCHEMA = 3
 
 # 分位数回看窗口 / 情绪分时序长度
 _PCTILE_WINDOW = 250
@@ -530,6 +531,39 @@ def _watch_tomorrow(panel, as_of, main_lines, ctx, streak_last, close_last,
     return out
 
 
+def _all_factor_snapshot(panel, ts, top_n=3):
+    """全部注册因子的当日截面摘要；单因子失败不影响复盘其他区块。"""
+    qfactor.load_all_factors()
+    rows, errors = [], []
+    for meta in qfactor.list_factors():
+        name = meta["name"]
+        try:
+            values = qfactor.compute_factor(name, panel).loc[:ts].iloc[-1]
+            values = pd.to_numeric(values, errors="coerce").replace([np.inf, -np.inf], np.nan)
+            valid = values.dropna()
+            top = valid.nlargest(top_n)
+            bottom = valid.nsmallest(top_n)
+            rows.append({
+                "name": name,
+                "category": meta.get("category") or "",
+                "description": meta.get("description") or "",
+                "coverage": int(len(valid)),
+                "mean": _jf(valid.mean()) if len(valid) else None,
+                "std": _jf(valid.std()) if len(valid) else None,
+                "top": [
+                    {"code": str(code), "name": panel.name_of(str(code)), "value": _jf(value)}
+                    for code, value in top.items()
+                ],
+                "bottom": [
+                    {"code": str(code), "name": panel.name_of(str(code)), "value": _jf(value)}
+                    for code, value in bottom.items()
+                ],
+            })
+        except Exception as e:
+            errors.append({"name": name, "error": str(e)})
+    return {"count": len(rows), "items": rows, "errors": errors}
+
+
 # ---------------------------------------------------------------------------
 # 主计算
 # ---------------------------------------------------------------------------
@@ -652,6 +686,15 @@ def _compute(panel, ts):
         "promote_rate_2plus": _jf(promote_2plus, 4),
         "max_streak": max_streak,
     }
+    factor_last = factor.iloc[-1].replace([np.inf, -np.inf], np.nan)
+    adjustment_factor = {
+        "source": "AmazingData.get_backward_factor",
+        "as_of": as_of,
+        "covered": int(factor_last.notna().sum()),
+        "total": int(len(factor_last)),
+        "coverage_ratio": _jf(factor_last.notna().mean(), 4),
+        "price_basis": "回测/复盘/量化因子统一使用后复权价格",
+    }
 
     # --- 行业上下文（mapping 缺失时 board fallback；失败 None） ---
     try:
@@ -708,6 +751,10 @@ def _compute(panel, ts):
                                              streak_last, c_last, a_last)
         except Exception:
             watch_tomorrow = []
+    try:
+        factor_snapshot = _all_factor_snapshot(panel, ts)
+    except Exception as e:
+        factor_snapshot = {"count": 0, "items": [], "errors": [{"name": "*", "error": str(e)}]}
 
     return {
         "schema": _SCHEMA,
@@ -720,6 +767,8 @@ def _compute(panel, ts):
         "margin_trend": margin_trend,
         "style_compass": style_compass,
         "watch_tomorrow": watch_tomorrow,
+        "factor_snapshot": factor_snapshot,
+        "adjustment_factor": adjustment_factor,
         "notes": _NOTES,
     }
 

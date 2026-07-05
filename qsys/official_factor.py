@@ -16,6 +16,7 @@
 
 import importlib.util
 import json
+import os
 import sys
 from datetime import datetime
 from pathlib import Path
@@ -30,9 +31,9 @@ ROOT = Path(__file__).resolve().parents[1]
 REPORTS_DIR = ROOT / "webapp" / "static" / "reports"
 
 # ad_factor_analysis skill 的官方报告渲染器位置（不存在则自动降级）
-SKILL_RENDERER = Path(
-    "C:/Users/Admin/.claude/skills/ad_factor_analysis/scripts/report_renderer.py"
-)
+SKILL_RENDERER = ROOT / Path(os.environ.get(
+    "AD_FACTOR_RENDERER", "skills/ad_factor_analysis/scripts/report_renderer.py"
+))
 
 BENCHMARK_CODE = "000300.SH"  # 回归法/分层法基准：沪深300（本地指数K线）
 

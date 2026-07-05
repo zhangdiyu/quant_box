@@ -25,7 +25,7 @@ pull_industry_data.py）完全结束后再运行本脚本！AmazingData 同一�
 日志：data/logs/pull_extras.log
 
 用法（cwd 任意）：
-    python F:/quant/scripts/pull_flow_extras.py [--only lhb|block|margin|all]
+    python scripts/pull_flow_extras.py [--only lhb|block|margin|all]
 """
 
 import argparse
@@ -37,6 +37,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import pandas as pd
+from tqdm import tqdm
 
 import ad_common as adc
 
@@ -174,8 +175,10 @@ def pull_one(info_data, key, codes, logger):
     frames = []
     printed_columns = False
     batches = list(adc.chunked(codes, BATCH_SIZE))
-    for i, batch in enumerate(batches, start=1):
+    pbar = tqdm(batches, desc=f"{key} 拉取", unit="批")
+    for i, batch in enumerate(pbar, start=1):
         tag = f"{key} 批次[{i}/{len(batches)}]"
+        pbar.set_postfix_str(f"{len(batch)} 只")
         try:
             raw, used_codes = fetch_batch(func, batch, logger, tag)
         except TypeError as e:

@@ -1,13 +1,13 @@
-# F:\quant 量化系统架构契约（v1）
+# 量化系统架构契约（v1）
 
 本文档是系统所有模块的**唯一契约**。所有实现必须严格遵守这里定义的函数签名、
 JSON 字段名、文件路径。有分歧时以本文档为准。
 
 ## 0. 环境
 
-- Python: `C:\Users\Admin\scoop\apps\python\current\python.exe`（3.13，bash 路径 `/c/Users/Admin/scoop/apps/python/current/python.exe`）
+- Python: 当前运行环境中的 `python`
 - 已安装：pandas, pyarrow, numpy, scipy, statsmodels, tables, fastapi, uvicorn, AmazingData(仅拉数脚本用)
-- 项目根：`F:\quant`，运行 CLI / server 时 cwd 必须是项目根（`qsys`、`webapp` 均为顶层包）
+- 运行 CLI / server 时 cwd 必须是项目根（`qsys`、`webapp` 均为顶层包）
 - 所有 .py/.js/.html 文件一律 UTF-8 编码；`# -*- coding: utf-8 -*-` 头
 - **禁止**在 qsys/webapp 中 import AmazingData 或做任何网络登录 —— web系统只读本地数据
   （唯一例外：scripts/ 下的拉数脚本；数据更新按钮以子进程方式调 scripts/update_daily.py）
@@ -16,7 +16,7 @@ JSON 字段名、文件路径。有分歧时以本文档为准。
 ## 1. 数据布局（已存在，由 scripts/ 拉取维护）
 
 ```
-F:\quant\data\
+data\
 ├── kline/{code}.parquet         # 单标的日K：index=date(DatetimeIndex,升序),
 │                                #   columns: code,open,high,low,close,volume,amount,backward_factor
 ├── balance_sheet/{code}.parquet # 资产负债表(仅A股)，含 MARKET_CODE,SECURITY_NAME,REPORTING_PERIOD,
@@ -44,7 +44,7 @@ F:\quant\data\
 ```python
 from qsys import data
 
-data.DATA_ROOT: Path            # F:/quant/data
+data.DATA_ROOT: Path            # <项目根>/data
 data.list_codes(kind="all"|"stock"|"etf") -> pd.DataFrame   # columns: code,type,name(可能为空str)
 data.load_kline(code, adjust="none"|"qfq"|"hfq", limit=None) -> pd.DataFrame|None
     # index=date; columns: open,high,low,close,volume,amount,backward_factor
@@ -273,7 +273,7 @@ Endpoints（全部前缀 /api）：
 - `POST /api/data/rebuild-panel` → 后台线程 build_panel(force=True)，双击防抖 → {"started":bool}
 - `GET /api/data/rebuild-panel/status` → {"running":bool,"meta":panel_meta()}
 
-PYTHON 常量 = `C:/Users/Admin/scoop/apps/python/current/python.exe`。
+PYTHON 使用 `sys.executable`。
 
 ## 9. 前端（Agent F1: 壳+总览+数据页；Agent F2: 个股+因子+板块页）
 
@@ -343,14 +343,14 @@ url参数 result=<id> 直接加载历史结果。
 
 ## 10. Skill（Agent G 实现）
 
-`F:\quant\.claude\skills\factor-dev\SKILL.md`，YAML frontmatter:
+`.agents/skills/factor-dev/SKILL.md`，YAML frontmatter:
 name: factor-dev；description 写清触发场景（本项目内开发量化因子/跑回测/查数据/看板块强度时用）。
 正文包含：数据布局速查、Panel字段表、@factor完整示例（含常见宽表写法：pct_change/rolling/ewm/rank）、
 新因子文件放哪、如何立即生效（POST /api/factors/reload 或 CLI）、CLI命令速查（含完整python路径）、
 REST API速查表、回测结果字段解读（IC/ICIR/分层单调性判断标准：|IC|>0.02可用，>0.04良好，
 ICIR>0.3稳定；分层需单调）、防未来函数守则、web页面URL导航。
-另写 `F:\quant\README.md`：系统总览、启动方式、页面功能、数据管道说明、目录结构。
-更新 `F:\quant\requirements.txt` 追加 fastapi/uvicorn。
+另写 `README.md`：系统总览、启动方式、页面功能、数据管道说明、目录结构。
+更新 `requirements.txt` 追加 fastapi/uvicorn。
 
 ## 11. 通用约束
 
@@ -916,12 +916,12 @@ scripts/live_query.py —— 自包含CLI（自己 ad.login，环境变量AD_*�
 - `--mode kline --code 600519.SH --days 30`：query_kline 近N日 → {"ok":true,"mode":"kline","code":..,
   "rows":[{date,open,high,low,close,volume,amount}...]}
 - `--mode fundamental --code X [--category 估值|盈利能力|...]`：产出90基本面指标。
-  实现方式：先 Read C:/Users/Admin/.claude/skills/ad_fundamental_analysis/scripts/run_fundamental_analysis.py，
+  实现方式：从环境变量 `AD_FUNDAMENTAL_SKILL_DIR` 指向的相对目录加载 `run_fundamental_analysis.py`，
   优先以模块方式复用其计算函数（sys.path注入后import），拿到结构化结果转JSON：
   {"ok":true,"mode":"fundamental","code":..,"categories":{类别名:[{name,value,date?}...]}}；
   无法模块化复用时降级为subprocess跑原脚本+解析其文本输出（尽力结构化，兜底raw字段）
 - `--mode technical --code X [--days 250]`：同法复用
-  C:/Users/Admin/.claude/skills/ad_technical_analysis/scripts/run_technical_analysis.py 的56指标
+  从环境变量 `AD_TECHNICAL_SKILL_DIR` 指向的相对目录加载 `run_technical_analysis.py` 的56指标
   → {"ok":true,"mode":"technical","code":..,"indicators":{指标名:最新值或{子字段:值}},"as_of":...}
 - 失败输出 {"ok":false,"error":"..."}，退出码0（由调用方看ok字段）；--timeout自我保护
 
@@ -959,7 +959,7 @@ def run_official_report(factor_name, start=None, end=None, quantiles=5) -> dict
     #   RegressionAnalysis(回归法) / FactorCrowdingAnalysis(拥挤度)——各自try/except独立降级
     # ④用框架自带的可视化/报告能力生成HTML（先探索AmazingData.factor_analysis有哪些
     #   report/plot方法——用dir()和源码.pyc旁的接口探测，skill的references或scripts目录
-    #   C:/Users/Admin/.claude/skills/ad_factor_analysis/ 下有示例代码可参考）；
+    #   `AD_FACTOR_RENDERER` 指向的相对路径下有示例代码可参考）；
     #   若框架无一键HTML，则把各分析对象的结果DataFrame/Series提出来，自己拼一个
     #   自包含HTML（内嵌ECharts或纯表格）写到 webapp/static/reports/{factor}_{ts}.html
     # 返回 {"ok":true,"factor","report_url":"/static/reports/xxx.html",

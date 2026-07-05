@@ -23,6 +23,7 @@ from fastapi.responses import JSONResponse
 from qsys import signals as qsignals
 from qsys import timing as qtiming
 from qsys import wshf as qwshf
+from qsys import bbi_main as qbbi
 from webapp.jsonutil import clean_json
 
 router = APIRouter()
@@ -46,6 +47,16 @@ def api_signals(code: str, lookback: int = 250):
 def api_wshf(code: str, lookback: int = 500):
     try:
         return clean_json(qwshf.stock_wshf_report(code, lookback=lookback))
+    except ValueError as e:
+        return _err(e, 400)
+    except Exception as e:
+        return _err(e)
+
+
+@router.get("/api/bbi-main/{code}")
+def api_bbi_main(code: str, lookback: int = 500):
+    try:
+        return clean_json(qbbi.stock_report(code, lookback=lookback))
     except ValueError as e:
         return _err(e, 400)
     except Exception as e:

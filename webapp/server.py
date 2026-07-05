@@ -36,11 +36,12 @@ from qsys import data
 from qsys import factor as qfactor
 from qsys import indicators as qind
 from qsys import backtest as qbt
+from qsys import live as qlive
 from qsys import sector as qsector
 
 # 固定 python 解释器路径（契约第8节）
-PYTHON = "C:/Users/Admin/scoop/apps/python/current/python.exe"
-PANEL_MISSING_MSG = "panel未构建，请先在数据管理页重建Panel"
+PYTHON = sys.executable.replace("\\", "/")
+PANEL_MISSING_MSG = "该功能需要完整Panel；服务仍可使用个股查询，请在数据下载完成后重建Panel"
 REQUIRED_ENVS = ("AD_USERNAME", "AD_PASSWORD", "AD_HOST", "AD_PORT")
 
 LOG_DIR = data.DATA_ROOT / "logs"
@@ -93,7 +94,8 @@ def guarded(func):
             result = func(*args, **kwargs)
         except FileNotFoundError as e:
             msg = PANEL_MISSING_MSG if "panel" in str(e).lower() else str(e)
-            return JSONResponse(status_code=500, content={"error": msg})
+            status = 503 if "panel" in str(e).lower() else 500
+            return JSONResponse(status_code=status, content={"error": msg, "code": "PANEL_REQUIRED"})
         except Exception as e:  # noqa: BLE001 —— 契约要求兜住一切异常返回500
             return JSONResponse(status_code=500, content={"error": str(e)})
         if isinstance(result, Response):
@@ -108,6 +110,7 @@ def guarded(func):
 # ---------------------------------------------------------------------------
 
 _names_cache = {"ts": 0.0, "map": {}}
+_codes_cache = {"stamp": None, "df": None}
 
 
 def _name_of(code):
@@ -121,6 +124,35 @@ def _name_of(code):
         except Exception:
             pass
     return _names_cache["map"].get(code, "") or ""
+
+
+def _code_search_frame():
+    """代码/中文名/拼音搜索索引，源文件变化后自动刷新。"""
+    stamps = []
+    for path in (data.CODE_LIST_CSV, data.NAMES_CSV):
+        try:
+            stamps.append(path.stat().st_mtime_ns)
+        except OSError:
+            stamps.append(None)
+    stamp = tuple(stamps)
+    if _codes_cache["df"] is not None and _codes_cache["stamp"] == stamp:
+        return _codes_cache["df"]
+
+    df = data.list_codes("all").copy()
+    if len(df):
+        try:
+            from pypinyin import Style, lazy_pinyin
+
+            names = df["name"].fillna("").astype(str)
+            df["_initials"] = names.map(
+                lambda s: "".join(lazy_pinyin(s, style=Style.FIRST_LETTER)).lower()
+            )
+            df["_pinyin"] = names.map(lambda s: "".join(lazy_pinyin(s)).lower())
+        except ImportError:
+            df["_initials"] = ""
+            df["_pinyin"] = ""
+    _codes_cache.update({"stamp": stamp, "df": df})
+    return df
 
 
 def _tail_lines(path, n):
@@ -193,6 +225,30 @@ def _read_state():
         return None
 
 
+def _panel_capability():
+    """只检查完整 Panel 缓存是否可读，不在 server 启动时构建或加载宽表。"""
+    meta = data.panel_meta("stock")
+    panel_dir = data.PANEL_ROOT / "stock"
+    missing = [f for f in data.PANEL_FIELDS if not (panel_dir / f"{f}.parquet").exists()]
+    ready = bool(meta) and not missing
+    return {
+        "available": ready,
+        "reason": "" if ready else PANEL_MISSING_MSG,
+        "missing_fields": missing,
+    }
+
+
+def _load_kline_with_live_fallback(code, adjust):
+    """本地无K线时按需调用银河API落盘，再重新读取；失败时保留降级原因。"""
+    df = data.load_kline(code, adjust=adjust)
+    if df is not None and len(df):
+        return df, None
+    refresh = qlive.live_kline_merge(code, days=500)
+    if refresh.get("ok"):
+        df = data.load_kline(code, adjust=adjust)
+    return df, refresh
+
+
 # ---------------------------------------------------------------------------
 # app 与静态资源
 # ---------------------------------------------------------------------------
@@ -248,9 +304,14 @@ def index():
 @app.get("/api/health")
 @guarded
 def api_health():
+    panel_capability = _panel_capability()
     return {
         "status": "ok",
         "panel": data.panel_meta("stock"),
+        "capabilities": {
+            "individual_kline": True,
+            "backtest": panel_capability,
+        },
         "factor_count": len(qfactor.list_factors()),
     }
 
@@ -258,13 +319,31 @@ def api_health():
 @app.get("/api/codes")
 @guarded
 def api_codes(q: str = "", kind: str = "all", limit: int = 50):
-    df = data.list_codes(kind)
+    df = _code_search_frame()
+    if kind in ("stock", "etf"):
+        df = df[df["type"] == kind]
     q = (q or "").strip()
     if q and len(df):
-        mask = df["code"].astype(str).str.startswith(q) | df["name"].astype(str).str.contains(
-            q, case=False, na=False, regex=False
+        needle = q.lower()
+        code = df["code"].fillna("").astype(str).str.lower()
+        name = df["name"].fillna("").astype(str).str.lower()
+        initials = df["_initials"].fillna("").astype(str)
+        pinyin = df["_pinyin"].fillna("").astype(str)
+        mask = (
+            code.str.startswith(needle)
+            | name.str.contains(needle, regex=False)
+            | initials.str.startswith(needle)
+            | pinyin.str.startswith(needle)
         )
-        df = df[mask]
+        df = df[mask].copy()
+        if len(df):
+            df["_rank"] = (
+                (code.loc[df.index] == needle).astype(int) * 8
+                + code.loc[df.index].str.startswith(needle).astype(int) * 4
+                + name.loc[df.index].str.startswith(needle).astype(int) * 2
+                + initials.loc[df.index].str.startswith(needle).astype(int)
+            )
+            df = df.sort_values(["_rank", "code"], ascending=[False, True])
     limit = max(1, min(int(limit), 500))
     df = df.head(limit)
     return [
@@ -277,9 +356,13 @@ def api_codes(q: str = "", kind: str = "all", limit: int = 50):
 @guarded
 def api_kline(code: str, adjust: str = "qfq", limit: int = 500, indicators: str = ""):
     # 全量加载再计算指标（MA60/BOLL 等需要足够历史），最后截取尾部 limit 根
-    full = data.load_kline(code, adjust=adjust)
+    full, refresh = _load_kline_with_live_fallback(code, adjust)
     if full is None or len(full) == 0:
-        return JSONResponse(status_code=404, content={"error": f"标的 {code} 无K线数据"})
+        detail = (refresh or {}).get("error") or (refresh or {}).get("reason")
+        content = {"error": f"标的 {code} 无K线数据"}
+        if detail:
+            content["live_error"] = detail
+        return JSONResponse(status_code=404, content=content)
     names = [s.strip() for s in (indicators or "").split(",") if s.strip()]
     ind = qind.compute_indicators(full, names) if names else {}
     df = full.iloc[-int(limit):] if limit and int(limit) > 0 else full
@@ -293,6 +376,7 @@ def api_kline(code: str, adjust: str = "qfq", limit: int = 500, indicators: str 
         "volume": df["volume"].tolist(),
         "amount": df["amount"].tolist(),
         "indicators": ind,
+        "on_demand_refresh": bool(refresh and refresh.get("ok")),
     }
 
 
@@ -302,9 +386,13 @@ def api_analysis(code: str, lookback: int = 250, adjust: str = "qfq"):
     # adjust 需与K线图当前复权模式一致，否则缺口/压力位会画在错误价位上
     if adjust not in ("qfq", "none", "hfq"):
         adjust = "qfq"
-    df = data.load_kline(code, adjust=adjust)
+    df, refresh = _load_kline_with_live_fallback(code, adjust)
     if df is None or len(df) == 0:
-        return JSONResponse(status_code=404, content={"error": f"标的 {code} 无K线数据"})
+        detail = (refresh or {}).get("error") or (refresh or {}).get("reason")
+        content = {"error": f"标的 {code} 无K线数据"}
+        if detail:
+            content["live_error"] = detail
+        return JSONResponse(status_code=404, content=content)
     gaps_all = qind.detect_gaps(df, lookback=lookback)
     unfilled = [g for g in gaps_all if not g.get("filled")]
     filled = [g for g in gaps_all if g.get("filled")]
@@ -441,6 +529,12 @@ _backtest_lock = threading.Lock()
 @app.post("/api/backtest")
 @guarded
 def api_backtest(payload: Optional[dict] = None):
+    capability = _panel_capability()
+    if not capability["available"]:
+        return JSONResponse(
+            status_code=503,
+            content={"error": capability["reason"], "code": "PANEL_REQUIRED"},
+        )
     payload = payload or {}
     factor_name = payload.get("factor")
     if not factor_name:
@@ -455,6 +549,7 @@ def api_backtest(payload: Optional[dict] = None):
             quantiles=int(payload.get("quantiles") or 5),
             horizon=int(payload.get("horizon") or 1),
             cost_bps=float(payload.get("cost_bps") or 0.0),
+            stock_pool=payload.get("stock_pool") or "all",
         )
     return result
 

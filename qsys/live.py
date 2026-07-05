@@ -17,8 +17,11 @@ data/live_cache/{mode}_{code}_{date}.json（带 category 时文件名追加 _{ca
 import json
 import os
 import subprocess
+import sys
 import threading
 import time
+import re
+import uuid
 from datetime import datetime
 from pathlib import Path
 
@@ -27,9 +30,11 @@ import pandas as pd
 from qsys import data
 
 ROOT = Path(__file__).resolve().parents[1]
-PYTHON = "C:/Users/Admin/scoop/apps/python/current/python.exe"
+# 使用启动 server 的同一个解释器；避免部署目录/用户名变化后实时查询失效。
+PYTHON = sys.executable
 LIVE_QUERY_SCRIPT = ROOT / "scripts" / "live_query.py"
 CACHE_DIR = data.DATA_ROOT / "live_cache"
+REQUEST_DIR = data.DATA_ROOT / "live_requests"
 
 SUBPROCESS_TIMEOUT = 300  # 秒；fundamental 全量拉多张表较慢，留足余量
 INTERNAL_TIMEOUT = 280    # live_query.py 的自我保护超时（先于外层触发，能回 JSON）
@@ -96,6 +101,54 @@ def last_call_info():
     return dict(_last_call)
 
 
+def _pull_full_running():
+    return "pull_full_market_data.py" in _get_cmdlines()
+
+
+def _request_kline_from_full_pull(code, timeout=120):
+    """让已登录的全量拉取进程代拉单只K线，避免第二次登录互踢。"""
+    code = str(code).upper().strip()
+    if not re.fullmatch(r"\d{6}\.(SH|SZ|BJ)", code):
+        return {"ok": False, "error": f"非法证券代码: {code}"}
+
+    REQUEST_DIR.mkdir(parents=True, exist_ok=True)
+    request_path = REQUEST_DIR / f"{code}.request.json"
+    error_path = REQUEST_DIR / f"{code}.error.json"
+    target = data.KLINE_DIR / f"{code}.parquet"
+    try:
+        error_path.unlink(missing_ok=True)
+        request_path.write_text(
+            json.dumps({"code": code, "requested_at": datetime.now().isoformat()}),
+            encoding="utf-8",
+        )
+    except Exception as e:
+        return {"ok": False, "error": f"写入优先拉取请求失败: {e}"}
+
+    started = time.time()
+    while time.time() - started < timeout:
+        if target.exists():
+            try:
+                if target.stat().st_size > 0:
+                    return {
+                        "ok": True,
+                        "delegated": True,
+                        "code": code,
+                        "seconds": round(time.time() - started, 2),
+                    }
+            except OSError:
+                pass
+        if error_path.exists():
+            try:
+                detail = json.loads(error_path.read_text(encoding="utf-8"))
+                return {"ok": False, "error": detail.get("error") or "全量进程代拉失败"}
+            except Exception:
+                return {"ok": False, "error": "全量进程代拉失败"}
+        if not _pull_full_running():
+            return {"ok": False, "retry_direct": True, "error": "全量拉取进程已结束"}
+        time.sleep(0.5)
+    return {"ok": False, "error": f"等待全量进程代拉 {code} 超时", "queued": True}
+
+
 def run_live(mode, code, **kw):
     """全局锁串行 → 子进程跑 scripts/live_query.py → 解析 stdout 最后一行 JSON。
 
@@ -143,6 +196,51 @@ def run_live(mode, code, **kw):
         return result
 
 
+def live_snapshot(codes):
+    """单次子进程登录批量取当前快照，不落盘；供盘中扫描器使用。"""
+    codes = [str(code).upper().strip() for code in codes if code]
+    if not codes:
+        return {"ok": False, "error": "实时快照代码列表为空"}
+    with _lock:
+        avail = live_available()
+        if not avail["available"]:
+            return {"ok": False, "reason": avail["reason"], "degraded": True}
+        REQUEST_DIR.mkdir(parents=True, exist_ok=True)
+        request_path = REQUEST_DIR / f"snapshot_{uuid.uuid4().hex}.json"
+        request_path.write_text(json.dumps(codes), encoding="utf-8")
+        cmd = [
+            PYTHON, str(LIVE_QUERY_SCRIPT), "--mode", "snapshot",
+            "--codes-file", str(request_path), "--timeout", str(INTERNAL_TIMEOUT),
+        ]
+        started = time.time()
+        try:
+            proc = subprocess.run(
+                cmd, cwd=str(ROOT), capture_output=True, timeout=SUBPROCESS_TIMEOUT,
+                env=os.environ.copy(),
+            )
+            lines = [
+                line for line in (proc.stdout or b"").decode(
+                    "utf-8", errors="ignore"
+                ).splitlines() if line.strip()
+            ]
+            result = json.loads(lines[-1]) if lines else {
+                "ok": False, "error": "live_query 无输出"
+            }
+        except subprocess.TimeoutExpired:
+            result = {"ok": False, "error": f"实时快照超时(>{SUBPROCESS_TIMEOUT}s)"}
+        except Exception as exc:
+            result = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+        finally:
+            request_path.unlink(missing_ok=True)
+        _last_call.update({
+            "mode": "snapshot", "code": f"{len(codes)} codes",
+            "at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "ok": bool(result.get("ok")),
+            "seconds": round(time.time() - started, 2),
+        })
+        return result
+
+
 # ---------------------------------------------------------------------------
 # kline 合并写回
 # ---------------------------------------------------------------------------
@@ -163,6 +261,12 @@ def live_kline_merge(code, days=30):
     返回 {"ok","merged_rows","new_rows","local_last","live_last","rt_bar"}。
     """
     with _lock:  # RLock：包住 run_live + 写回，防与本模块其他调用交错写文件
+        if _pull_full_running():
+            delegated = _request_kline_from_full_pull(code)
+            if delegated.get("ok"):
+                return delegated
+            if not delegated.get("retry_direct"):
+                return delegated
         res = run_live("kline", code, days=days)
         if not res.get("ok"):
             return res

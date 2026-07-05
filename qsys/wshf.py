@@ -8,7 +8,7 @@
             随后15日内 close 收复破位日 close 才确认为"假破位洗盘"（确认日进入阶段1，
             确认之前不计任何分——避免前视）；washout_low=破位日起15日窗口内最低low
             （随行情滚动更新至窗口结束）。
-  ②pierce   破位日后40个交易日内：昨收<max(MA5,10,20,30,60)、今收>全部五条MA、
+  ②pierce   放量洗盘破位日后的10个交易日内：昨收<max(MA5,10,20,30,60)、今收>全部五条MA、
             阳线ret>=4%、volume>=1.5×vma20 → 形态确立（阶段2，第一波）。
             回本目标价 target = 2×washout_low（操盘资金回本位）。
   ③bbi_touch pierce后曾连续>=5日 close>BBI，之后首个 low<=BBI 且 close>=0.97×BBI 的日子
@@ -44,7 +44,7 @@ WASHOUT_VOL_MULT = 1.0  # 破位日量能倍数（volume >= N×vma20）。
                         # 下无法识别，按验证要求调参至1.0（破位日量不低于20日均量）。
 RECOVER_WIN = 15        # 破位后收复窗口（15日内 close 收复破位日 close，假破位确认）
 WASHOUT_LOW_WIN = 15    # washout_low = 破位日起该窗口内最低 low
-PIERCE_WIN = 40         # 破位日后多少个交易日内出现一阳穿多线
+PIERCE_WIN = 10         # 一阳穿多线前N个交易日内必须出现放量洗盘破位
 PIERCE_MIN_RET = 0.04   # 穿线日最小阳线涨幅
 PIERCE_VOL_MULT = 1.5   # 穿线日放量倍数
 MA_PERIODS = (5, 10, 20, 30, 60)
@@ -72,7 +72,7 @@ ADVICE_NOTE = ("阶段③首次回踩BBI为该战法定义的主升浪临界买�
 
 STAGE_INFO = {
     0: ("无形态", "未检测到有效的放量洗盘形态"),
-    1: ("①洗盘确认", "放量破位后15日内收复破位日收盘（假破位确认），等待一阳穿多线"),
+    1: ("①洗盘确认", "放量破位后15日内收复破位日收盘；仅破位后10个交易日内出现穿线才有效"),
     2: ("②一阳穿多线", "形态确立，第一波拉升中：目标回本位=2×形态低点，通常不回头"),
     3: ("③首踩BBI·临界", "主升浪临界买点：砸到BBI未跌穿站稳（战法核心买点）"),
     4: ("④主升浪", "站上BBI且BBI五日斜率向上，主升浪进行中"),
@@ -91,7 +91,7 @@ def _detect(close, low, high, volume):
     价格须为同一复权口径（qfq 或 hfq 均可，比较/比率不受常数比例影响）。
 
     返回 dict[str, np.ndarray]（全部 T×N）：
-      stage(int8 0..5) / pierce / touch / woconf / invalid (bool 当日事件)
+      stage(int8 0..5) / pierce / touch / target_hit / woconf / invalid (bool 当日事件)
       woidx / pidx / tidx (int 事件在时间轴上的行号，无=-1，仅形态存续期间有值)
       wolow / whigh (float32 形态低点 / 阶段高点，仅存续期间有值)
       score(float32 §46 连续打分)
@@ -139,6 +139,7 @@ def _detect(close, low, high, volume):
     qualified = np.zeros(N, dtype=bool)           # 已满足"曾连续>=5日 close>BBI"
     wave_high = np.full(N, np.nan, dtype=np.float32)
     below60 = np.zeros(N, dtype=np.int32)         # 形态期间 close<MA60 连续天数
+    target_reached = np.zeros(N, dtype=bool)      # 每轮形态的2×洗盘低点目标只触发一次
 
     def _reset(m):
         stage[m] = 0
@@ -151,12 +152,14 @@ def _detect(close, low, high, volume):
         qualified[m] = False
         wave_high[m] = np.nan
         below60[m] = 0
+        target_reached[m] = False
 
     # ---- 输出 ----
     out = {
         "stage": np.zeros((T, N), dtype=np.int8),
         "pierce": np.zeros((T, N), dtype=bool),
         "touch": np.zeros((T, N), dtype=bool),
+        "target_hit": np.zeros((T, N), dtype=bool),
         "woconf": np.zeros((T, N), dtype=bool),
         "invalid": np.zeros((T, N), dtype=bool),
         "woidx": np.full((T, N), -1, dtype=it),
@@ -183,7 +186,7 @@ def _detect(close, low, high, volume):
         #   "洗盘加深"——同一轮洗盘的更深破位，重启 pending（破位日=今日，须再次
         #   在15日内收复今日close，量能条件豁免：价格已在形态低点下方）。
         # 连续10日<MA60：仅 stage>=2 生效——①阶段价格本就在均线系统下方等待穿线
-        #   （契约给了40日穿线窗口），若此时套用会使形态几乎必死。
+        #   （当前给了10日穿线窗口），若此时套用会使形态几乎必死。
         act = stage > 0
         m60 = (stage >= 2) & valid & np.isfinite(ma60_t)
         below60 = np.where(m60, np.where(c < ma60_t, below60 + 1, 0), below60)
@@ -216,7 +219,7 @@ def _detect(close, low, high, volume):
                    & np.isfinite(maxma[t]) & (c > maxma[t])   # 今收 > 全部五条MA
                    & (RET[t] >= PIERCE_MIN_RET)               # 阳线 >= 4%
                    & (VR[t] >= PIERCE_VOL_MULT)               # 放量
-                   & ((t - wo_bidx) <= PIERCE_WIN))           # 破位日后40日内
+                   & ((t - wo_bidx) <= PIERCE_WIN))           # 破位日后10日内
         else:
             s12 = np.zeros(N, dtype=bool)
 
@@ -231,7 +234,15 @@ def _detect(close, low, high, volume):
         t_idx[s12] = -1
         wave_high[s12] = h[s12]
 
-        # 40日内未出现穿线 → 静默重置（非失效）
+        # 穿线后首次触及“回本位=2×洗盘低点”；盘中最高价触及即记事件。
+        target_hit = (
+            (stage >= 2) & ~target_reached & valid
+            & np.isfinite(h) & np.isfinite(wo_low)
+            & (h >= TARGET_MULT * wo_low)
+        )
+        target_reached |= target_hit
+
+        # 10日内未出现穿线 → 静默重置（非失效）
         tmo = (stage == 1) & ((t - wo_bidx) > PIERCE_WIN)
         if tmo.any():
             _reset(tmo)
@@ -270,6 +281,7 @@ def _detect(close, low, high, volume):
         out["stage"][t] = stage
         out["pierce"][t] = s12
         out["touch"][t] = s23
+        out["target_hit"][t] = target_hit
         out["woconf"][t] = rec
         out["woidx"][t] = np.where(act, wo_bidx, -1)
         out["pidx"][t] = np.where(act, p_idx, -1)
@@ -325,7 +337,8 @@ def wide_events(panel=None):
         out = _detect(close, low, high, panel.volume)
         idx, cols = close.index, close.columns
         ev = {k: pd.DataFrame(out[k], index=idx, columns=cols)
-              for k in ("score", "pierce", "touch", "stage", "wolow", "woidx", "pidx")}
+              for k in ("score", "pierce", "touch", "target_hit",
+                        "stage", "wolow", "woidx", "pidx")}
         ev["elapsed"] = round(time.time() - t0, 2)
         _wide_cache["key"] = key
         _wide_cache["events"] = ev
@@ -481,6 +494,11 @@ def stock_wshf_report(code, lookback=500):
         if t >= start_i:
             markers.append({"date": str(dates[t].date()), "kind": "bbi_touch",
                             "price": _rnd(lows[t], 3), "label": "踩"})
+    for t in np.nonzero(out["target_hit"][:, 0])[0]:
+        if t >= start_i:
+            target_price = TARGET_MULT * float(out["wolow"][t, 0])
+            markers.append({"date": str(dates[t].date()), "kind": "target_hit",
+                            "price": _rnd(target_price, 3), "label": "倍"})
     markers.sort(key=lambda m: m["date"])
 
     lines = []

@@ -11,6 +11,7 @@ import pandas as pd
 from qsys import data
 
 INDEX_DIR = data.DATA_ROOT / "index"
+CONSTITUENTS_PATH = INDEX_DIR / "constituents.parquet"
 
 # 常用基准（拉取脚本至少要覆盖这些）
 COMMON_BENCHMARKS = {
@@ -46,6 +47,48 @@ def load_index_kline(code, limit=None):
     if limit:
         df = df.iloc[-int(limit):]
     return df
+
+
+def constituent_mask(index_code, dates, codes):
+    """按 in_date/out_date 生成历史指数成分掩码（date×code）。
+
+    缺少本地成分文件或指定指数无记录时明确报错，避免静默退回全市场。
+    """
+    index_code = str(index_code or "").strip()
+    if not index_code or index_code == "all":
+        return pd.DataFrame(True, index=dates, columns=codes)
+    if not CONSTITUENTS_PATH.exists():
+        raise ValueError(
+            "指数成分数据未就绪，请先运行 scripts/pull_index_data.py"
+        )
+    try:
+        frame = pd.read_parquet(CONSTITUENTS_PATH)
+    except Exception as exc:
+        raise ValueError(f"指数成分数据读取失败: {exc}") from exc
+    required = {"index_code", "code", "in_date", "out_date"}
+    missing = required.difference(frame.columns)
+    if missing:
+        raise ValueError(f"指数成分数据缺少字段: {sorted(missing)}")
+    members = frame[frame["index_code"].astype(str) == index_code].copy()
+    if members.empty:
+        raise ValueError(f"指数 {index_code} 没有本地成分记录")
+
+    dates = pd.DatetimeIndex(dates)
+    codes = pd.Index(codes)
+    mask = pd.DataFrame(False, index=dates, columns=codes)
+    for row in members.itertuples(index=False):
+        code = str(row.code)
+        if code not in mask.columns:
+            continue
+        start = pd.to_datetime(row.in_date, errors="coerce")
+        end = pd.to_datetime(row.out_date, errors="coerce")
+        active = pd.Series(True, index=dates)
+        if pd.notna(start):
+            active &= dates >= start
+        if pd.notna(end):
+            active &= dates < end
+        mask.loc[active.to_numpy(), code] = True
+    return mask
 
 
 def benchmark_returns(benchmark="equal", panel=None):

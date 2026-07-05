@@ -257,7 +257,8 @@
       end: val("#fx-end") || null,
       quantiles: parseInt(val("#fx-quantiles"), 10) || 5,
       horizon: parseInt(val("#fx-horizon"), 10) || 1,
-      cost_bps: parseFloat(val("#fx-cost")) || 0
+      cost_bps: parseFloat(val("#fx-cost")) || 0,
+      stock_pool: val("#fx-stock-pool") || "all"
     };
     var neutral = [];
     if (root.querySelector("#fx-neu-ind") && root.querySelector("#fx-neu-ind").checked) neutral.push("industry");
@@ -369,6 +370,7 @@
       horizons: SENS_HORIZONS,
       quantiles_list: SENS_QUANTILES
     };
+    payload.stock_pool = val("#fx-stock-pool") || "all";
     btn.disabled = true;
     var old = btn.textContent;
     btn.textContent = "敏感性计算中…";
@@ -463,6 +465,7 @@
         esc(res.id || "") + " · 因子 <b style='color:#d8dee6;'>" + esc(res.factor || "") + "</b>" +
         " · " + esc(res.run_at || "") + " · " + (res.n_days || 0) + " 个交易日" +
         (res.coverage && res.coverage.mean_stocks != null ? " · 日均 " + Math.round(res.coverage.mean_stocks) + " 只" : "") +
+        (res.params && res.params.stock_pool_name ? " · 股票池: " + esc(res.params.stock_pool_name) : "") +
         (res.params && res.params.neutral && res.params.neutral.length ? " · 中性化: " + esc(res.params.neutral.join("+")) : "") +
       "</div>" +
       (fMeta ? '<div class="card" style="padding:6px 12px;margin-bottom:10px;">' + factorInfoHTML(fMeta) + "</div>" : "") +
@@ -675,6 +678,7 @@
   function mount(el, params) {
     params = params || {};
     state.root = el;
+    if (params.factor) state.selectedFactor = params.factor;
     state.loadSeq++;
     disposeCharts();
 
@@ -696,6 +700,11 @@
               '<div id="fx-cur-factor" style="font-size:15px;min-width:110px;padding:4px 0;">（未选择）</div></div>' +
             '<label style="font-size:12px;color:#8b98a8;">开始<br><input id="fx-start" placeholder="20200101" style="width:100px;"></label>' +
             '<label style="font-size:12px;color:#8b98a8;">结束<br><input id="fx-end" placeholder="留空至今" style="width:100px;"></label>' +
+            '<label style="font-size:12px;color:#8b98a8;">股票池<br><select id="fx-stock-pool" style="width:110px;">' +
+              '<option value="all">全市场</option>' +
+              '<option value="000300.SH">沪深300</option>' +
+              '<option value="000905.SH">中证500</option>' +
+            '</select></label>' +
             '<label style="font-size:12px;color:#8b98a8;">分层数<br><input id="fx-quantiles" type="number" value="5" min="2" max="20" style="width:64px;"></label>' +
             '<label style="font-size:12px;color:#8b98a8;">持有期<br><input id="fx-horizon" type="number" value="1" min="1" max="60" style="width:64px;"></label>' +
             '<label style="font-size:12px;color:#8b98a8;">成本bps<br><input id="fx-cost" type="number" value="0" min="0" step="1" style="width:72px;"></label>' +

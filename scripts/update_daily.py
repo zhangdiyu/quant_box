@@ -31,6 +31,7 @@ import argparse
 import json
 
 import pandas as pd
+from tqdm import tqdm
 
 import ad_common as adc
 
@@ -90,14 +91,18 @@ def run(lookback_days, with_financials, sleep_sec, batch_size):
 
     stock_codes, etf_codes = adc.get_universe(base_data, end_date)
     logger.info(f"股票代码 {len(stock_codes)} 只，ETF代码 {len(etf_codes)} 只（含新上市/新发行）")
-    adc.save_code_list(stock_codes, etf_codes)
+    code_names = adc.fetch_code_names(base_data)
+    adc.save_code_list(stock_codes, etf_codes, code_names)
+    logger.info(f"证券简称 {len(code_names)} 条")
 
     stock_set = set(stock_codes)
     codes = stock_codes + etf_codes
     batches = list(adc.chunked(codes, batch_size))
     logger.info(f"共 {len(codes)} 只标的，分 {len(batches)} 批")
 
-    for i, batch in enumerate(batches, start=1):
+    pbar = tqdm(batches, desc="增量更新", unit="批")
+    for i, batch in enumerate(pbar, start=1):
+        pbar.set_postfix_str(f"{len(batch)} 只")
         logger.info(f"--- 批次 {i}/{len(batches)}（{len(batch)} 只）---")
         try:
             pull_kline_batch_incremental(market_data, batch, begin_date, end_date, logger)

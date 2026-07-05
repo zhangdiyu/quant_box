@@ -19,7 +19,7 @@
 日志：data/logs/pull_index.log
 
 用法（cwd 任意）：
-    python F:/quant/scripts/pull_index_data.py
+    python scripts/pull_index_data.py
 """
 
 import re
