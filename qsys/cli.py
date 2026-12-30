@@ -6,6 +6,7 @@
     build-panel   构建/重建全市场宽表缓存
     list-factors  列出已注册因子
     backtest      运行单因子回测并打印统计表
+    validate-timing 验证一个或多个标的的择时策略
     serve         启动 Web 服务（uvicorn，默认端口 8088）
 
 也可从任意 cwd 直接以文件方式运行（入口处已把项目根插入 sys.path）。
@@ -121,6 +122,26 @@ def cmd_backtest(args):
     print(f"网页查看: http://localhost:8088/#/factor?result={res['id']}")
 
 
+def cmd_validate_timing(args):
+    """每个标的一行 JSON，便于批量比较，出错时保留其余标的的结果。"""
+    from qsys.timing_validation import validate_timing
+    params = json.loads(args.params)
+    failed = False
+    for code in args.codes:
+        try:
+            report = validate_timing(
+                code, args.strategy, params, args.start, args.end,
+                cost_bps=args.cost_bps, slippage_bps=args.slippage_bps,
+                train_days=args.train_days, test_days=args.test_days,
+                holdout_days=args.holdout_days, evaluate_holdout=args.evaluate_holdout)
+            print(json.dumps(report, ensure_ascii=False, allow_nan=False))
+        except (ValueError, TypeError, KeyError, OverflowError) as exc:
+            print(f"{code}: {exc}", file=sys.stderr)
+            failed = True
+    if failed:
+        sys.exit(1)
+
+
 def cmd_serve(args):
     """serve：启动 FastAPI Web 服务。"""
     import os
@@ -157,6 +178,20 @@ def _build_parser():
     sp.add_argument("--cost-bps", dest="cost_bps", type=float, default=0.0,
                     help="单边换手成本（基点，默认0）")
     sp.set_defaults(func=cmd_backtest)
+
+    sp = sub.add_parser("validate-timing", help="滚动验证择时策略，输出 JSON Lines")
+    sp.add_argument("codes", nargs="+", help="例如 510050.SH 510300.SH")
+    sp.add_argument("--strategy", default="dual_ma")
+    sp.add_argument("--params", default="{}", help="策略参数 JSON 对象")
+    sp.add_argument("--start")
+    sp.add_argument("--end")
+    sp.add_argument("--cost-bps", type=float, default=15.)
+    sp.add_argument("--slippage-bps", type=float, default=10.)
+    sp.add_argument("--train-days", type=int, default=504)
+    sp.add_argument("--test-days", type=int, default=126)
+    sp.add_argument("--holdout-days", type=int, default=252)
+    sp.add_argument("--evaluate-holdout", action="store_true", help="显式查看留出期，查看后勿再用其调参")
+    sp.set_defaults(func=cmd_validate_timing)
 
     sp = sub.add_parser("serve", help="启动Web服务")
     sp.add_argument("--port", type=int, default=8088, help="端口（默认8088）")

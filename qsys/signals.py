@@ -77,7 +77,7 @@ def _mfv(df):
     return df["amount"] * clv
 
 
-def compute_rule_contributions(df):
+def compute_rule_contributions(df, *, strict=False):
     """7条可回放规则的带符号贡献宽表 DataFrame(index=df.index, columns=rule key)。
 
     每列值 = 当日该规则触发的带符号权重（未触发为0）。全程 pandas 向量化
@@ -115,6 +115,8 @@ def compute_rule_contributions(df):
                   + ef["pierce"].astype(float) * 1.5
                   - ef["invalid"].astype(float) * 2.0)
     except Exception:  # 缺列/数据异常时该规则整体降级为0，不影响其余规则
+        if strict:
+            raise ValueError("形态规则计算失败，无法可靠归因")
         wshf_c = pd.Series(0.0, index=df.index)
 
     return pd.DataFrame(

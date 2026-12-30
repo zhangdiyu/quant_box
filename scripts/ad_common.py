@@ -241,7 +241,7 @@ def upsert_kline_parquet(df_new, path: Path):
 
 
 def upsert_financial_parquet(df_new, path: Path):
-    """按(REPORTING_PERIOD, STATEMENT_TYPE)去重合并写入，用于增量更新"""
+    """增量保留不同公告版本；同一期、同一类型且公告日期相同才覆盖。"""
     if df_new is None or len(df_new) == 0:
         return False
     if path.exists():
@@ -249,7 +249,8 @@ def upsert_financial_parquet(df_new, path: Path):
         df = pd.concat([df_old, df_new], ignore_index=True)
     else:
         df = df_new.reset_index(drop=True)
-    key_cols = [c for c in ("REPORTING_PERIOD", "STATEMENT_TYPE") if c in df.columns]
+    key_cols = [c for c in ("REPORTING_PERIOD", "STATEMENT_TYPE",
+                            "ACTUAL_ANN_DATE", "ANN_DATE") if c in df.columns]
     if key_cols:
         df = df.drop_duplicates(subset=key_cols, keep="last")
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -270,6 +271,9 @@ def pull_financial_batch(info_data, batch, logger, upsert_fn):
         for code, df in (result or {}).items():
             if upsert_fn(df, out_dir / f"{code}.parquet"):
                 ok += 1
+        if ok:
+            # 每批仅一次，使已生成的基本面、股本 PIT 缓存知道有新公告。
+            (out_dir / ".updated").touch()
         logger.info(f"{name} 批次完成：{ok}/{len(batch)} 只有数据")
 
 

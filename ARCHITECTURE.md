@@ -46,7 +46,8 @@ from qsys import data
 
 data.DATA_ROOT: Path            # <项目根>/data
 data.list_codes(kind="all"|"stock"|"etf") -> pd.DataFrame   # columns: code,type,name(可能为空str)
-data.load_kline(code, adjust="none"|"qfq"|"hfq", limit=None) -> pd.DataFrame|None
+data.load_kline(code, adjust="none"|"qfq"|"hfq", limit=None, *, asof=None) -> pd.DataFrame|None
+    # 先截取到 asof（含），再复权。因子只用已知值前填，起初缺失则以首个有效因子为基准。
     # index=date; columns: open,high,low,close,volume,amount,backward_factor
     # qfq=前复权(price*factor/latest_factor, 用于图表), hfq=后复权(price*factor, 用于计算)
     # limit=N 只返回最后N行; 文件不存在/损坏返回 None
@@ -122,14 +123,15 @@ def run_backtest(factor_name, start=None, end=None, quantiles=5, horizon=1,
                  cost_bps=0.0, min_stocks=100, save=True) -> dict
 ```
 流程：`load_all_factors()` → `compute_factor(factor_name)` 得 F(date×code) →
-前向收益 fwd = panel.returns.shift(-horizon)（horizon>1 时用 close_adj.pct_change(horizon).shift(-horizon)）→
-逐日截面：剔除 F 或 fwd 为 NaN 的股票，当日有效股票数 < min_stocks 的日期跳过 →
+按 end 截断因子输入，保留 start 前预热。前向收益 fwd = close_adj.shift(-horizon) / close_adj - 1，
+先截断价格再算标签。截止日外的收益不可用于训练或评估。
 - RankIC 序列：spearman(F_t, fwd_t)（用 scipy.stats.spearmanr 或 rank 后 corr）
 - IC 衰减：horizon ∈ {1,5,10,20} 各算 IC 均值
-- 分层：按 F_t 排名分 quantiles 组（Q1=因子值最小，Qn=最大），组内等权次日收益，
-  日频复利累计；long_short = Qn - Q1（日收益差）
-- 换手率：Qn 组相邻两日持仓集合变动比例 turnover_t = |新增|/组大小
-- 成本：组日收益 - turnover_t * cost_bps/10000
+- 分层仅按当日有价、有量、因子有效的股票排名，不按未来报价筛选。截面不足时不建新组。
+- params.method = daily_sleeves_v2。每个交易日分配 1/horizon 给当日等权组，
+  聚合最近 horizon 组的目标权重。只复利逐日收盘收益。停牌冻结，按前价估值至复牌。
+- 换手按漂移后的原持仓与调仓后权重之差的绝对值求和，含建仓。成本按单边基点扣除。
+  long_short = Qn 毛收益 - Q1 毛收益 - 两腿成本。这是收盘到收盘的研究口径，未模拟融券与涨跌停。
 - 统计：ann_ret=(1+r).prod()**(252/n)-1, sharpe=mean/std*sqrt(252), max_dd, win_rate
 - 分年度统计
 
@@ -445,7 +447,7 @@ A股真实约束（这是与因子分层回测的核心差异，必须实现）�
 
 qsys/neutralize.py：
 ```python
-def build_shares_table(force=False) -> pd.DataFrame  # 从balance_sheet逐股取TOT_SHARE按ANN_DATE生效，
+def build_shares_table(force=False) -> pd.DataFrame  # 从balance_sheet逐股取TOT_SHARE，实际公告日优先，
     # 前向填充成日频宽表，缓存 data/aux/shares.parquet（读一次~6000个文件，只在缓存缺失/force时做）
 def size_factor(panel) -> pd.DataFrame       # ln(close*shares)，shares缺失的股票为NaN
 def industry_dummies(codes) -> pd.DataFrame|None  # 用sector.load_industry_mapping()；无行业数据回退board
@@ -612,6 +614,25 @@ stock.js 修改（本期该文件归本模块独占）：
    区间+成本+「运行」→ 净值vs买入持有双线图、stats卡片行（用§24的tips）、交易明细表
    （entry/exit/收益率红绿/持有天数）
 
+### 23.1 择时稳健性验证
+
+`POST /api/timing/validate` 对应 `qsys.timing_validation.validate_timing`。参数沿用择时回测，
+策略默认 dual_ma，支持七种本地技术策略，另接收 train_days=504、test_days=126、
+holdout_days=252、evaluate_holdout=false、expected_snapshot=null。
+
+- 交易日按本地日线计。保留开始日前预热。每个训练截止日重算一次历史信号，与开发期对应前缀比对。
+  该抽查能发现一部分前视偏差，无法验证数据提供方的历史版本。成交与普通择时共用次日开盘逻辑，
+  无成交时顺延，反向信号可取消。期末未平仓按收盘估值，不虚扣卖出成本。
+- 每折按训练期净累计收益减最大回撤选择参数，同分优先基准。候选只含基准和单参数上下扰动，
+  双参数热力图仅供诊断。测试段仓位连续，末段可短于 test_days。各折收益可按时间复合。
+- baseline、stressed、walk_forward 分别为固定参数、固定参数双倍成本、滚动选参结果。
+  区间内的买入持有按首日开盘至末日收盘计算，跨折按前收接续。返回 folds、sensitivity、
+  surface、warnings，以及综合信号分的 ablation。每条规则的收益贡献为基准减去删除后的收益，
+  回撤改善为删除后的回撤幅度减去基准回撤幅度。
+- 末段默认只用日历划界，holdout 为 null。selected_params 在此前的最后一个训练窗口确定。
+  网页显式复核时固定截止日期，以 expected_snapshot 校验开发期行情和留出日历后才评估。
+  本功能不限制重复查看，复核后再调参会破坏独立性。
+
 ## 24. 指标tips解读（style.css追加 + factor.js/portfolio.js修改，本模块独占这三个文件）
 
 - style.css 末尾追加 `.q-tip` 组件：行内小"?"圆圈图标，hover 显示 data-tip 内容的
@@ -666,7 +687,12 @@ fundamental.py —— PIT日频宽表构建器（防未来函数的关键）：
 def build_fund_panel(force=False) -> dict   # 缓存 data/fund_panel/{field}.parquet + meta.json
 def get_fund(field) -> DataFrame            # 懒加载缓存，date x code, float32
 ```
-构建逻辑：逐股读三大报表parquet（容错），筛 STATEMENT_TYPE==1(合并报表，注意类型可能是str或int都兼容)，按报告期排序；每条记录在**公告日**(ACTUAL_ANN_DATE优先，缺失用ANN_DATE)生效（PIT），ffill 成日频对齐 panel.dates。字段（TTM=当期累计+上年年报-上年同期累计，Q4即年报值；上年缺失该期NaN）：
+财报增量保留同一报告期的不同公告。按实际公告日重放各版本，旧报告期修订可更新最新 TTM
+和同比的分量，不能覆盖当时的历史结果。缺分量时保持缺失。基本面和股本缓存校验 pit-v2
+与各财报目录 .updated 时间戳。无法还原原始数据中已覆盖的版本。
+逐股读三大报表，筛 STATEMENT_TYPE==1 的合并报表，按公告日和报告期排序。
+ACTUAL_ANN_DATE 优先，缺失用 ANN_DATE。按交易日向前填充。
+TTM = 当期累计 + 上年年报 - 上年同期累计，Q4 直接取年报值。
 net_profit_ttm(NET_PRO_EXCL_MIN_INT_INC), revenue_ttm(TOT_OPERA_REV缺失用OPERA_REV), ocf_ttm(NET_CASH_FLOWS_OPERA_ACT), equity(TOT_SHARE_EQUITY_EXCL_MIN_INT), assets(TOTAL_ASSETS), liab(TOTAL_LIAB), cost_ttm(LESS_OPERA_COST的TTM), net_profit_yoy(利润TTM同比), revenue_yoy(营收TTM同比)
 市值：mktcap = panel.close × shares（shares用 qsys.neutralize.build_shares_table 缓存）
 
@@ -763,7 +789,8 @@ def get_positions() -> dict
 
 ## 35. 测试套件（tests/目录）
 
-先 pip install pytest（用完整python路径 -m pip）。只测本轮**不被编辑**的稳定模块，不依赖网络，不污染data/：
+先安装 pytest 和 httpx。测试不依赖网络，不写入真实 data/ 目录。
+- test_timing_validation.py、test_backtest_boundaries.py、test_fundamental_pit.py 覆盖时序验证、交易成本、停复牌和披露版本。
 - tests/conftest.py：合成小panel fixture（构造10股×300日随机游走OHLCV的mock Panel对象，monkeypatch qsys.data.get_panel）
 - test_indicators.py：ma/bbi/macd/kdj/rsi/boll手工小样本对拍；detect_gaps/support_resistance边界（空/3行/h==l）
 - test_jsonutil.py：clean_json全类型

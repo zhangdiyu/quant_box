@@ -3,8 +3,8 @@
 中性化与严谨检验模块（ARCHITECTURE.md 第16节契约）。
 
 - build_shares_table: 从 data/balance_sheet/{code}.parquet 逐股读 TOT_SHARE，
-  按公告日 ANN_DATE 生效前向填充成日频宽表（对齐 panel.dates），
-  缓存到 data/aux/shares.parquet（读一次约6000个文件，只在缓存缺失/force时重建）。
+  实际公告日优先，按披露版本前向填充成日频宽表（对齐 panel.dates），
+  缓存到 data/aux/shares.parquet，旧版本或报表更新后重建。
   同一报告期多条记录：合并报表 STATEMENT_TYPE=='1' 优先；
   同一公告日多条：取最新报告期；并剔除"后公告的旧报告期"事件（报告期须递增）。
 - size_factor: ln(close * shares)，shares 缺失/非正的位置为 NaN。
@@ -16,6 +16,7 @@
 本模块 import 自身不触碰任何数据文件。
 """
 
+import json
 import math
 
 import numpy as np
@@ -23,6 +24,7 @@ import pandas as pd
 
 from qsys import data
 from qsys import sector
+from qsys import fundamental
 
 # 股本日频宽表缓存路径。契约路径为 data/aux/，但 "aux" 是 Windows 保留设备名
 # （Win10 下 mkdir 直接报 WinError 267），无法创建时回退 data/aux_win/。
@@ -64,52 +66,27 @@ def _load_share_events(path):
 
     读取/解析失败或无有效数据返回 None（容忍部分数据，不崩溃）。
     """
-    cols = ["STATEMENT_TYPE", "REPORTING_PERIOD", "ANN_DATE", "TOT_SHARE"]
-    try:
-        df = pd.read_parquet(path, columns=cols)
-    except Exception:
+    cols = ["TOT_SHARE"]
+    df = fundamental._prep(fundamental._read_statement(path, cols), cols, shares=True)
+    if df is None:
         return None
-    try:
-        df = df.dropna(subset=["ANN_DATE", "TOT_SHARE"])
-        df = df[df["TOT_SHARE"] > 0]
-        if len(df) == 0:
-            return None
-        # 日期先 str() 再 to_datetime（v1 教训：整数会被当纳秒时间戳）
-        ann = pd.to_datetime(df["ANN_DATE"].astype(str), errors="coerce")
-        period = pd.to_numeric(df["REPORTING_PERIOD"].astype(str), errors="coerce")
-        df = pd.DataFrame({
-            "ann": ann,
-            "period": period,
-            "pref": (df["STATEMENT_TYPE"].astype(str) == "1").astype(int),
-            "share": df["TOT_SHARE"].astype("float64"),
-        }).dropna(subset=["ann", "period"])
-        if len(df) == 0:
-            return None
-        # 同一报告期多条 → 合并报表('1')优先
-        df = df.sort_values(["period", "pref"]).drop_duplicates("period", keep="last")
-        # 同一公告日多条 → 取最新报告期
-        df = df.sort_values(["ann", "period"]).drop_duplicates("ann", keep="last")
-        # 剔除"后公告的旧报告期"（如后来补披露的历史报表），保证生效序列不倒退
-        df = df[df["period"] >= df["period"].cummax()]
-        s = df.set_index("ann")["share"]
-        return s if len(s) else None
-    except Exception:
-        return None
+    return fundamental._event_series(df["ann"], df["per"], df["TOT_SHARE"])
 
 
 def build_shares_table(force=False):
     """总股本日频宽表（index=panel.dates, columns=code, float）。
 
-    从 balance_sheet 逐股取 TOT_SHARE 按 ANN_DATE 生效、前向填充；
-    缓存 data/aux/shares.parquet，缓存存在且 force=False 时直接读缓存对齐返回。
+    从 balance_sheet 逐股取 TOT_SHARE 按实际公告日生效、前向填充；
+    缓存 data/aux/shares.parquet，版本和报表更新时间匹配且 force=False 时复用。
     """
     panel = data.get_panel("stock")
+    revision = fundamental._pit_revision(BS_DIR)
 
     cache = _shares_cache_path(create=False)
     if not force and cache is not None:
         try:
-            wide = pd.read_parquet(cache)
-            if len(wide):
+            if json.loads(cache.with_suffix(".meta.json").read_text(encoding="utf-8")) == revision:
+                wide = pd.read_parquet(cache)
                 wide.index = pd.to_datetime(wide.index)
                 wide = wide.sort_index()
                 return wide.reindex(panel.dates, method="ffill")
@@ -136,6 +113,7 @@ def build_shares_table(force=False):
         cache = _shares_cache_path(create=True)
         if cache is not None:
             wide.to_parquet(cache)
+            cache.with_suffix(".meta.json").write_text(json.dumps(revision), encoding="utf-8")
     except Exception:
         pass  # 缓存写失败不影响本次使用
 
