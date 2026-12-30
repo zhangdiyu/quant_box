@@ -40,10 +40,27 @@ _CORPORATE_ACTION_RATIOS = np.array(
 )
 
 
+def _causal_factor(raw):
+    """只向前填充；起始缺失时在数值首次出现的当天开始按其相对变化复权。"""
+    filled = raw.where(np.isfinite(raw) & (raw > 0)).ffill()
+    if filled.empty:
+        return filled
+    if isinstance(filled, pd.Series):
+        if pd.isna(filled.iloc[0]) and filled.notna().any():
+            filled = filled / filled.dropna().iloc[0]
+    else:
+        missing = filled.columns[filled.iloc[0].isna()]
+        if len(missing):
+            first = filled[missing].apply(lambda col: col.loc[col.first_valid_index()]
+                                          if col.first_valid_index() is not None else 1.)
+            filled[missing] = filled[missing].div(first, axis=1)
+    return filled.fillna(1.)
+
+
 def effective_backward_factor(df):
     """银河后复权因子 + 明确拆并份额断层兜底，返回连续有效的因子序列。
 
-    银河因子优先；缺失值双向填充。若复权后仍出现极端隔夜跳变，且能被常见
+    银河因子优先；缺失值只沿用历史。若复权后仍出现极端隔夜跳变，且能被常见
     拆并倍率解释，则从该日开始叠加倍率。返回 Series.attrs["inferred_dates"]
     供诊断使用。
     """
@@ -51,11 +68,7 @@ def effective_backward_factor(df):
     raw = (pd.to_numeric(df["backward_factor"], errors="coerce")
            if "backward_factor" in df.columns
            else pd.Series(np.nan, index=index))
-    if raw.notna().any():
-        base = raw.ffill().bfill()
-    else:
-        base = pd.Series(1.0, index=index, dtype=float)
-    base = base.replace([np.inf, -np.inf], np.nan).ffill().bfill().fillna(1.0)
+    base = _causal_factor(raw)
 
     close = pd.to_numeric(df.get("close"), errors="coerce")
     open_ = pd.to_numeric(df.get("open"), errors="coerce")
@@ -110,7 +123,7 @@ def list_codes(kind="all"):
     return df.reset_index(drop=True)
 
 
-def load_kline(code, adjust="none", limit=None):
+def load_kline(code, adjust="none", limit=None, *, asof=None):
     """读单标的日K。adjust: none|qfq(前复权,图表用)|hfq(后复权,计算用)。失败返回None。"""
     path = KLINE_DIR / f"{code}.parquet"
     if not path.exists():
@@ -122,10 +135,15 @@ def load_kline(code, adjust="none", limit=None):
     if df is None or len(df) == 0:
         return None
     df = df.sort_index()
+    if asof:
+        df = df.loc[:pd.Timestamp(str(asof))]
+        if df.empty:
+            return None
     if "backward_factor" not in df.columns:
+        df.attrs["missing_backward_factor"] = True
         df["backward_factor"] = 1.0
-    factor = effective_backward_factor(df)
     if adjust in ("qfq", "hfq"):
+        factor = effective_backward_factor(df)
         scale = factor / factor.iloc[-1] if adjust == "qfq" else factor
         for col in ("open", "high", "low", "close"):
             df[col] = (df[col] * scale).round(4)
@@ -229,6 +247,20 @@ def panel_meta(kind="stock"):
         return None
 
 
+class PanelThrough:
+    """为因子保留历史预热，限制可见的面板日期，不修改共享面板。"""
+    def __init__(self, panel, end):
+        self._panel = panel
+        self.dates = panel.dates[panel.dates <= end]
+
+    def __getattr__(self, name):
+        field = getattr(self._panel, name)
+        if isinstance(field, pd.DataFrame):
+            field = field.iloc[:len(self.dates)]
+        setattr(self, name, field)
+        return field
+
+
 class Panel:
     """全市场宽表的懒加载容器。各字段为 DataFrame(index=date, columns=code, float32)。"""
 
@@ -277,7 +309,7 @@ class Panel:
             stored = self._load("factor").reindex(
                 index=self.close.index, columns=self.close.columns
             )
-            filled = stored.ffill().bfill().fillna(1.0)
+            filled = _causal_factor(stored)
             overnight = (self.open * filled).div(
                 (self.close.shift(1) * filled.shift(1)).where(self.close.shift(1) > 0)
             )

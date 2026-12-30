@@ -184,6 +184,8 @@
     mainChart: null,   // 主图 echarts 实例
     vpChart: null,     // 量价密集区小图实例
     timingChart: null, // 择时回测净值图实例
+    timingSeq: 0,      // 常规回测与稳健性验证互不覆盖
+    validationSeq: 0,
     strategies: null,  // /api/timing/strategies 缓存
     lastData: null,    // 最近一次加载的 {kline, analysis, trades, signal}（信号开关重绘用）
     loadSeq: 0,        // 加载序号，防止过期响应覆盖
@@ -1174,9 +1176,25 @@
   // ---------- 个股择时回测（契约第23节） ----------
 
   function resetTiming() {
+    state.timingSeq++;
     disposeCharts(["timingChart"]);
-    var box = state.root && state.root.querySelector("#stk-tm-result");
-    if (box) box.innerHTML = emptyHTML("选择策略参数后点击「运行」");
+    var root = state.root;
+    root.querySelector("#stk-tm-result").innerHTML = emptyHTML("选择策略参数后点击「运行」");
+    var run = root.querySelector("#stk-tm-run");
+    run.disabled = root.querySelector("#stk-tm-strategy").disabled;
+    run.textContent = "运行";
+    resetValidation(root);
+  }
+
+  function resetValidation(root) {
+    state.validationSeq++;
+    var strategy = root.querySelector("#stk-tm-strategy").value;
+    var unsupported = strategy === "factor" || /^event_/.test(strategy);
+    var btn = root.querySelector("#stk-tm-validate");
+    btn.disabled = !strategy || unsupported;
+    btn.textContent = "稳健性验证";
+    root.querySelector("#stk-tm-validation").textContent = unsupported
+      ? "因子和事件驱动策略暂不支持稳健性验证，仍可运行普通回测。" : "";
   }
 
   // 带符号收益着色（A股红涨绿跌）
@@ -1204,7 +1222,7 @@
         var isNum = typeof p.default === "number";
         return '<label style="display:flex;flex-direction:column;gap:2px;">' + esc(p.label) +
           '<input class="stk-tm-param" data-key="' + esc(p.key) + '" data-num="' + (isNum ? "1" : "0") +
-          '" value="' + esc(p.default) + '" style="width:80px;"></label>';
+          '" value="' + esc(p.default) + '"' + (isNum ? ' type="number" step="any"' : '') + ' style="width:80px;"></label>';
       }).join("");
     }
 
@@ -1219,27 +1237,38 @@
         return;
       }
     }
-    if (!root.isConnected || !Array.isArray(state.strategies) || !state.strategies.length) return;
+    if (!sel.isConnected || !Array.isArray(state.strategies) || !state.strategies.length) return;
     sel.innerHTML = state.strategies.map(function (s) {
       return '<option value="' + esc(s.key) + '" title="' + esc(s.desc || "") + '">' + esc(s.name) + "</option>";
     }).join("");
-    sel.addEventListener("change", renderParams);
+    sel.addEventListener("change", function () { renderParams(); resetTiming(); });
     renderParams();
+    resetValidation(root);
+    root.querySelector("#stk-tm-form").addEventListener("input", function (e) {
+      if (e.target !== sel) resetTiming();
+    });
+    root.querySelector("#stk-tm-windows").addEventListener("input", function () {
+      resetValidation(root);
+    });
     runBtn.addEventListener("click", function () { runTiming(root); });
+    root.querySelector("#stk-tm-validate").addEventListener("click", function () {
+      runValidation(root);
+    });
   }
 
-  async function runTiming(root) {
-    if (!state.code) { Q.toast("请先选择标的", "info"); return; }
+  function timingPayload(root) {
+    // 防止错误的费率、滑点或策略参数被 parseFloat 静默转成零或默认值。
+    for (var input of root.querySelectorAll('#stk-tm-form input[type="number"]')) {
+      if (!input.reportValidity()) return null;
+    }
     var sel = root.querySelector("#stk-tm-strategy");
-    var runBtn = root.querySelector("#stk-tm-run");
-    var box = root.querySelector("#stk-tm-result");
     var params = {};
     root.querySelectorAll(".stk-tm-param").forEach(function (inp) {
       var v = inp.value.trim();
       if (!v) return;
       params[inp.dataset.key] = inp.dataset.num === "1" ? parseFloat(v) : v;
     });
-    var payload = {
+    return {
       code: state.code,
       strategy: sel.value,
       params: params,
@@ -1248,6 +1277,15 @@
       cost_bps: parseFloat(root.querySelector("#stk-tm-cost").value) || 0,
       slippage_bps: parseFloat(root.querySelector("#stk-tm-slip").value) || 0
     };
+  }
+
+  async function runTiming(root) {
+    if (!state.code) { Q.toast("请先选择标的", "info"); return; }
+    var runBtn = root.querySelector("#stk-tm-run");
+    var box = root.querySelector("#stk-tm-result");
+    var payload = timingPayload(root);
+    if (!payload) return;
+    var seq = ++state.timingSeq;
     runBtn.disabled = true;
     runBtn.textContent = "运行中…";
     disposeCharts(["timingChart"]);
@@ -1258,14 +1296,154 @@
     } catch (e) {
       err = e;
     }
+    if (!box.isConnected || seq !== state.timingSeq) return;
     runBtn.disabled = false;
     runBtn.textContent = "运行";
-    if (!root.isConnected) return;
     if (err || !res) {
       box.innerHTML = emptyHTML("回测失败：" + (err ? err.message : "无返回"));
       return;
     }
     renderTimingResult(box, res);
+  }
+
+  async function runValidation(root, previous) {
+    if (!state.code) { Q.toast("请先选择标的", "info"); return; }
+    var btn = root.querySelector("#stk-tm-validate");
+    if (btn.disabled) return;
+    var box = root.querySelector("#stk-tm-validation");
+    var payload = timingPayload(root);
+    if (!payload) return;
+    for (var inp of root.querySelectorAll("#stk-tm-windows input")) {
+      if (!inp.reportValidity()) return;
+      payload[inp.name] = inp.valueAsNumber;
+    }
+    // 查看留出结果时，必须沿用上次验证的标的、参数、成本及窗口。
+    if (previous && JSON.stringify(previous.payload) !== JSON.stringify(payload)) {
+      resetValidation(root);
+      box.textContent = "输入已变化，请重新验证后再查看留出期。";
+      return;
+    }
+    var seq = ++state.validationSeq;
+    btn.disabled = true;
+    btn.textContent = "验证中…";
+    box.innerHTML = loadingHTML(previous ? "计算留出期结果…" : "检查历史信号，滚动验证样本外表现…");
+    try {
+      var res = await Q.api("/timing/validate", {
+        method: "POST", body: Object.assign({}, payload, { evaluate_holdout: !!previous },
+          previous ? { end: previous.end, expected_snapshot: previous.snapshot } : {})
+      });
+      if (!box.isConnected || seq !== state.validationSeq) return;
+      box.innerHTML = validationHTML(res, !!previous);
+      var reveal = box.querySelector("#stk-tm-reveal");
+      if (reveal) reveal.addEventListener("click", function () {
+        runValidation(root, { payload: payload, end: res.holdout_end, snapshot: res.snapshot });
+      });
+    } catch (e) {
+      if (box.isConnected && seq === state.validationSeq) {
+        box.innerHTML = emptyHTML("验证失败：" + e.message);
+      }
+    } finally {
+      if (box.isConnected && seq === state.validationSeq) {
+        btn.disabled = false;
+        btn.textContent = "稳健性验证";
+      }
+    }
+  }
+
+  function validationHTML(res, revealed) {
+    var strategy = state.strategies.find(function (s) { return s.key === res.strategy; });
+    function paramsText(params) {
+      return Object.keys(params || {}).map(function (k) {
+        var field = ((strategy && strategy.params_schema) || []).find(function (p) { return p.key === k; });
+        return (field ? field.label : k) + " " + params[k];
+      }).join(" / ") || "默认参数";
+    }
+    function pct(v) { return Number.isFinite(v) ? n2(v * 100) + "%" : "—"; }
+    function points(v) {
+      return Number.isFinite(v) ? (v > 0 ? "+" : "") + n2(v * 100) : "—";
+    }
+    function statsRow(label, s) {
+      return "<tr><td>" + esc(label) + "</td><td>" + retHTML(s.total_return) +
+        "</td><td>" + pct(s.max_dd) + "</td><td>" + points(s.excess_return) +
+        "</td><td>" + points(s.dd_reduction) + "</td><td>" + pct(s.exposure) +
+        "</td><td>" + n2(s.n_trades, 0) + "</td><td>" + n2(s.worst_losing_streak, 0) + "</td></tr>";
+    }
+    function table(headers, rows) {
+      return '<div class="table-wrap"><table><thead><tr>' +
+        headers.map(function (h) { return "<th>" + esc(h) + "</th>"; }).join("") +
+        "</tr></thead><tbody>" + rows + "</tbody></table></div>";
+    }
+    function comparison(rows) {
+      return table(["方案", "累计收益", "最大回撤", "超额", "回撤改善", "持仓占比", "开仓数", "最长连亏"], rows);
+    }
+    function detail(title, items, content) {
+      return '<details class="fund-group"><summary><span>' + esc(title) + "</span><b>" +
+        items.length + "</b></summary>" + content + "</details>";
+    }
+    function benchmark(s) {
+      return "买入持有收益 " + retHTML(s.bh_return) + "，最大回撤 " + pct(s.bh_max_dd);
+    }
+    var folds = res.folds, cases = res.sensitivity, rules = res.ablation || [];
+    var html = [
+      "<b>" + esc(res.code) + " · " + esc(strategy ? strategy.name : res.strategy) + " · 样本外对比</b>",
+      '<div class="dim">' + esc(folds[0].start) + " 至 " + esc(res.development_end) +
+      " · 训练 " + n2(res.train_days, 0) + " 日，测试 " + n2(res.test_days, 0) +
+      " 日 · 抽查 " + n2(res.checks.prefix_count, 0) + " 个历史截点，比较截断前后信号。</div>",
+      (res.warnings || []).map(function (w) { return '<div style="color:var(--warn);">' + esc(w) + "</div>"; }).join(""),
+      comparison(statsRow("固定参数", res.baseline) + statsRow("固定参数 · 双倍成本", res.stressed) +
+        statsRow("滚动选参", res.walk_forward)),
+      '<div class="dim">' + benchmark(res.baseline) + "。超额和回撤改善均相对买入持有，单位为百分点，正值表示更好。</div>",
+      detail("逐段测试区间与所选参数", folds, comparison(folds.map(function (f) {
+        return statsRow(f.start + " 至 " + f.end + " · " + paramsText(f.params), f.stats);
+      }).join("")))
+    ];
+    if (cases.length > 1) {
+      html.push(detail("参数敏感性 · 单项上下调整 10%，整数周期至少变动 1 日", cases, comparison(cases.map(function (c, i) {
+        return statsRow((i === 0 ? "基准 · " : "") + paramsText(c.params), c.stats);
+      }).join(""))));
+    }
+    if (res.surface && res.surface.length) {
+      var grid = res.surface, keys = Object.keys(res.params);
+      function values(key) {
+        return Array.from(new Set(grid.map(function (cell) { return cell.params[key]; })))
+          .sort(function (a, b) { return a - b; });
+      }
+      var xs = values(keys[0]), ys = values(keys[1]);
+      var scale = Math.max.apply(null, grid.map(function (cell) { return Math.abs(cell.total_return); })) || 1;
+      var labels = keys.map(function (key) {
+        var field = ((strategy && strategy.params_schema) || []).find(function (p) { return p.key === key; });
+        return field ? field.label : key;
+      });
+      var heat = table([labels[1] + " ↓ / " + labels[0] + " →"].concat(xs.map(String)), ys.map(function (y) {
+        return "<tr><td>" + esc(String(y)) + "</td>" + xs.map(function (x) {
+          var cell = grid.find(function (c) { return c.params[keys[0]] === x && c.params[keys[1]] === y; });
+          if (!cell) return "<td>—</td>";
+          var r = cell.total_return, rgb = r > 0 ? "234,76,76" : "29,178,124";
+          var opacity = (Math.abs(r) / scale * 0.45).toFixed(3);
+          var fixed = x === res.params[keys[0]] && y === res.params[keys[1]];
+          return '<td style="background:rgba(' + rgb + ',' + opacity + ');">' +
+            (fixed ? "<b>基准</b> " : "") + pct(r) + "<br>回撤 " + pct(cell.max_dd) + "</td>";
+        }).join("") + "</tr>";
+      }).join(""));
+      html.push(detail("参数热力图 · 固定参数的样本外累计收益和最大回撤", grid,
+        '<div class="dim">红涨绿跌，颜色越深代表收益绝对值越大。两项同时变化的组合仅供对照，不参与滚动选参。</div>' + heat));
+    }
+    if (rules.length) {
+      html.push(detail("逐项去掉信号 · 正数表示该信号有助于提升收益或降低回撤", rules,
+        table(["信号", "收益贡献（百分点）", "回撤改善（百分点）"], rules.map(function (r) {
+          return "<tr><td>" + esc(r.label || r.rule) + "</td><td>" + points(r.return_contribution) +
+            "</td><td>" + points(r.dd_reduction) + "</td></tr>";
+        }).join(""))));
+    }
+    html.push('<div style="margin-top:12px;"><b>留出期 · ' + esc(res.holdout_start) + " 至 " +
+      esc(res.holdout_end) + "</b> · " + esc(paramsText(res.selected_params)) + "</div>");
+    if (revealed && res.holdout) {
+      html.push(comparison(statsRow("留出期", res.holdout)), '<div class="dim">' + benchmark(res.holdout) + "</div>");
+    } else {
+      html.push('<div class="form-row"><span style="color:var(--warn);">查看后再调参，这段数据就不能用于独立验证。</span>' +
+        '<button id="stk-tm-reveal" class="btn-sm">查看留出期结果</button></div>');
+    }
+    return html.join("");
   }
 
   function renderTimingResult(box, res) {
@@ -1617,12 +1795,21 @@
               '<div id="stk-tm-form" style="display:flex;flex-wrap:wrap;gap:10px;align-items:flex-end;font-size:12px;color:#8b98a8;">' +
                 '<label style="display:flex;flex-direction:column;gap:2px;">策略<select id="stk-tm-strategy" style="min-width:130px;"></select></label>' +
                 '<span id="stk-tm-params" style="display:flex;gap:10px;flex-wrap:wrap;"></span>' +
-                '<label style="display:flex;flex-direction:column;gap:2px;">开始<input id="stk-tm-start" value="20230101" placeholder="YYYYMMDD" style="width:92px;"></label>' +
+                '<label style="display:flex;flex-direction:column;gap:2px;">开始<input id="stk-tm-start" value="20220101" placeholder="YYYYMMDD" style="width:92px;"></label>' +
                 '<label style="display:flex;flex-direction:column;gap:2px;">结束<input id="stk-tm-end" placeholder="至今" style="width:92px;"></label>' +
-                '<label style="display:flex;flex-direction:column;gap:2px;">成本bps<input id="stk-tm-cost" value="15" style="width:64px;"></label>' +
-                '<label style="display:flex;flex-direction:column;gap:2px;">滑点bps<input id="stk-tm-slip" value="10" style="width:64px;"></label>' +
+                '<label style="display:flex;flex-direction:column;gap:2px;">成本bps<input id="stk-tm-cost" type="number" step="any" min="0" required value="15" style="width:80px;"></label>' +
+                '<label style="display:flex;flex-direction:column;gap:2px;">滑点bps<input id="stk-tm-slip" type="number" step="any" min="0" required value="10" style="width:80px;"></label>' +
                 '<button id="stk-tm-run">运行</button>' +
+                '<button id="stk-tm-validate" class="btn-primary" disabled>稳健性验证</button>' +
               "</div>" +
+              '<div id="stk-tm-windows" class="form-row" style="margin:10px 0 0;">' +
+                '<span class="dim">验证窗口（交易日）</span>' +
+                '<label>训练 <input name="train_days" type="number" min="60" max="10000" value="504" required style="width:88px;"></label>' +
+                '<label>测试 <input name="test_days" type="number" min="20" max="2500" value="126" required style="width:80px;"></label>' +
+                '<label>留出 <input name="holdout_days" type="number" min="20" max="2500" value="252" required style="width:80px;"></label>' +
+              "</div>" +
+              '<div class="dim" style="font-size:12px;margin-top:6px;">稳健性验证默认不看留出期。普通回测覆盖整个所选区间，可能提前看到留出结果。历史不足可清空开始日期。</div>' +
+              '<div id="stk-tm-validation" aria-live="polite" style="margin-top:10px;font-size:12px;line-height:1.8;"></div>' +
               '<div id="stk-tm-result" style="margin-top:10px;">' + emptyHTML("选择策略参数后点击「运行」") + "</div>" +
             "</div>" +
           "</div>" +

@@ -65,16 +65,9 @@ def _dstr(ts):
 # 计算子模块
 # ---------------------------------------------------------------------------
 
-def _forward_returns(panel, horizon):
-    """t 日的前向收益宽表：t+1..t+horizon 的复利收益，shift(-horizon) 对齐到 t。
-
-    horizon=1 时即 panel.returns.shift(-1)；horizon>1 用
-    close_adj.pct_change(horizon).shift(-horizon)。
-    """
-    h = int(horizon)
-    if h == 1:
-        return panel.returns.shift(-1)
-    return panel.close_adj.pct_change(h, fill_method=None).shift(-h)
+def _forward_returns(close, horizon):
+    """close 已按截止日裁剪，跨越训练/评估边界的标签保持空值。"""
+    return (close.shift(-horizon) / close - 1).replace([np.inf, -np.inf], np.nan)
 
 
 def _rank_ic(F, R, min_stocks):
@@ -108,19 +101,31 @@ def _quantile_groups(F, valid, counts, quantiles):
     return q.clip(upper=int(quantiles))
 
 
-def _turnover_series(mask):
-    """持仓集合换手率：turnover_t = |新增成员| / 当日组大小。
+def _group_returns(mask, next_day, can_trade, horizon):
+    """等权分层，每日分配 1/h 资金给新组，剩余资金起初持币。
 
-    mask: bool 宽表（date x code），True 表示该日属于该组。
-    首日无前置持仓，换手记 0（建仓成本不计入）。
+    只复利次日收益，避免把重叠的 h 日标签当作日收益重复计入。
+    停牌仓位冻结，其他仓位最多使用剩余资金。按收盘价盯市，复牌跳空只计一次。
     """
-    prev = mask.shift(1, fill_value=False)
-    added = (mask & ~prev).sum(axis=1)
-    size = mask.sum(axis=1)
-    t = (added / size.replace(0, np.nan)).fillna(0.0)
-    if len(t):
-        t.iloc[0] = 0.0
-    return t
+    weights = mask.div(mask.sum(axis=1).clip(lower=1), axis=0)
+    if horizon > 1:
+        weights = weights.rolling(horizon, min_periods=1).sum() / horizon
+    gross, traded = np.zeros(len(mask)), np.zeros(len(mask))
+    held = np.zeros(mask.shape[1])
+    for i, (target, ret, liquid) in enumerate(zip(
+            weights.to_numpy(), next_day, can_trade)):
+        frozen = ~liquid
+        desired = np.where(liquid, target, 0.)
+        budget = max(0., 1. - held[frozen].sum())
+        demand = desired.sum()
+        if demand > budget:
+            desired *= budget / demand
+        desired[frozen] = held[frozen]
+        traded[i] = np.abs(desired - held).sum()
+        gross[i] = (desired * ret).sum()
+        # 下一次调仓前按资产涨跌更新持仓权重。成本独立从组合日收益扣除。
+        held = desired * (1. + ret) / (1. + gross[i])
+    return pd.Series(gross, index=mask.index), pd.Series(traded, index=mask.index)
 
 
 def _perf_stats(r):
@@ -137,7 +142,7 @@ def _perf_stats(r):
     if sd > 0:  # NaN > 0 为 False，n=1 时自动跳过
         out["sharpe"] = _f(float(r.mean()) / sd * math.sqrt(TRADING_DAYS))
     cum = (1.0 + r).cumprod()
-    out["max_dd"] = _f(float((cum / cum.cummax() - 1.0).min()))
+    out["max_dd"] = _f(float((cum / cum.cummax().clip(lower=1.) - 1.0).min()))
     out["win_rate"] = _f(float((r > 0).mean()))
     return out
 
@@ -174,9 +179,14 @@ def run_backtest(factor_name, start=None, end=None, quantiles=5, horizon=1,
         raise ValueError("quantiles 至少为 2")
     if horizon < 1:
         raise ValueError("horizon 至少为 1")
+    if not math.isfinite(cost_bps) or not 0 <= cost_bps < 10000:
+        raise ValueError("cost_bps 必须在 [0, 10000) 内")
 
     load_all_factors()
     panel = data.get_panel("stock")
+    end_ts = pd.to_datetime(str(end)) if end else None
+    if end_ts is not None:
+        panel = data.PanelThrough(panel, end_ts)
     F = compute_factor(factor_name, panel)
     # 对齐到 panel 的全日期/全代码，防止因子自行裁剪过
     F = F.reindex(index=panel.dates, columns=panel.close.columns)
@@ -192,15 +202,11 @@ def run_backtest(factor_name, start=None, end=None, quantiles=5, horizon=1,
         )
         F = F.where(pool_mask)
 
-    # 区间过滤只作用在因子端；前向收益先在全量日期上算好再对齐，
-    # 这样 end 附近的 fwd 仍能用到 end 之后的真实行情
+    # 先裁剪价格，再计算所有期限的标签，尤其不能让训练尾部借用下一折价格。
     # 注意必须先转str：pd.to_datetime(20240101) 会把整数当纳秒时间戳解析成1970年
     start_ts = pd.to_datetime(str(start)) if start else None
-    end_ts = pd.to_datetime(str(end)) if end else None
     if start_ts is not None:
         F = F.loc[F.index >= start_ts]
-    if end_ts is not None:
-        F = F.loc[F.index <= end_ts]
 
     # 中性化（契约第16节）：逐日截面 OLS 残差，行业哑变量/ln市值
     neutral = [str(x) for x in neutral] if neutral else None
@@ -209,25 +215,32 @@ def run_backtest(factor_name, start=None, end=None, quantiles=5, horizon=1,
                             industry="industry" in neutral,
                             size="size" in neutral)
 
-    fwd = _forward_returns(panel, horizon).reindex(F.index)
-
-    # 逐日截面：剔除 F 或 fwd 为 NaN 的股票；有效数 < min_stocks 的日期跳过
-    valid = F.notna() & fwd.notna()
+    close = panel.close_adj.loc[start_ts:end_ts]
+    if len(close) <= horizon:
+        raise ValueError("区间内交易日不足以计算前向收益")
+    # 最后一个交易日无次日收益。只按当时信息入组，未来是否缺报价不改变持仓。
+    F = F.iloc[:-1].replace([np.inf, -np.inf], np.nan)
+    close = close.where((close > 0) & np.isfinite(close))
+    liquid = close.iloc[:-1].notna() & (panel.volume.reindex(index=F.index, columns=F.columns) > 0)
+    valid = F.notna() & liquid
     counts = valid.sum(axis=1)
-    keep = counts >= min_stocks
+    keep = counts >= max(min_stocks, quantiles)
     if not bool(keep.any()):
         raise ValueError(
             f"因子 {factor_name} 在指定区间内没有满足 min_stocks={min_stocks} "
             f"的交易日（区间过窄或数据尚未拉全）"
         )
-    F = F.loc[keep]
-    fwd = fwd.loc[keep]
-    valid = valid.loc[keep]
-    counts = counts.loc[keep]
+    # 仅去掉开头的预热期。截面不足的交易日不建新组，已有组合仍逐日盯市。
+    start_valid = keep.idxmax()
+    valid = valid.loc[start_valid:].mul(keep.loc[start_valid:], axis=0)
+    F = F.loc[start_valid:].where(valid)
+    counts = valid.sum(axis=1)
     dates = F.index
 
     # ---- RankIC 序列与统计 ----
+    fwd = _forward_returns(close, horizon).reindex(dates)
     ic, _ = _rank_ic(F, fwd, min_stocks)
+    del fwd
     ic_valid = ic.dropna()
     n_ic = len(ic_valid)
     ic_mean = float(ic_valid.mean()) if n_ic else float("nan")
@@ -245,24 +258,28 @@ def run_backtest(factor_name, start=None, end=None, quantiles=5, horizon=1,
         if h == horizon:
             decay[str(h)] = _f(ic_mean)
             continue
-        fwd_h = _forward_returns(panel, h).reindex(dates)
+        fwd_h = _forward_returns(close, h).reindex(dates)
         ic_h, _ = _rank_ic(F, fwd_h, min_stocks)
         decay[str(h)] = _f(ic_h.mean())
+        del fwd_h
 
     # ---- 分层组合 ----
     q = _quantile_groups(F, valid, counts, quantiles)
-    Rv = fwd.where(valid)
+    next_day = _forward_returns(close.ffill(), 1).reindex(dates).fillna(0.).to_numpy()
+    can_trade = liquid.loc[dates].to_numpy(dtype=bool)
     group_labels = ["Q%d" % g for g in range(1, quantiles + 1)]
 
-    net_ret, turn = {}, {}
+    net_ret, turn, gross_ret = {}, {}, {}
     for g, label in enumerate(group_labels, start=1):
         mask = q == g
-        raw = Rv.where(mask).mean(axis=1).fillna(0.0)  # 组内等权次日收益
-        t = _turnover_series(mask)
-        net_ret[label] = raw - t * cost_bps / 1e4      # 成本按组自身换手扣除
+        raw, t = _group_returns(mask, next_day, can_trade, horizon)
+        gross_ret[label] = raw
+        net_ret[label] = raw - t * cost_bps / 1e4
         turn[label] = t
 
-    ls = net_ret[group_labels[-1]] - net_ret[group_labels[0]]  # long_short = Qn - Q1
+    # 用两腿毛收益之差减去双方成本；相减净收益会把空头成本错误地变成收入。
+    hi, lo = group_labels[-1], group_labels[0]
+    ls = gross_ret[hi] - gross_ret[lo] - (turn[hi] + turn[lo]) * cost_bps / 1e4
 
     quantile_cum = {label: _flist((1.0 + net_ret[label]).cumprod())
                     for label in group_labels}
@@ -295,6 +312,7 @@ def run_backtest(factor_name, start=None, end=None, quantiles=5, horizon=1,
             "quantiles": quantiles,
             "horizon": horizon,
             "cost_bps": _f(cost_bps),
+            "method": "daily_sleeves_v2",
             "neutral": list(neutral) if neutral else None,
             "universe_filter": universe_filter,
             "stock_pool": stock_pool,

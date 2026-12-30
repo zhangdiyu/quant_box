@@ -89,6 +89,30 @@ python -m qsys.cli build-panel
 以上命令使用当前环境中的 `python`。
 全量拉取可能仍在进行中：系统所有模块都容忍部分数据（缺失/损坏文件自动跳过）。
 
+## 择时策略的稳健性验证
+
+在个股页面的「个股择时回测」中选择技术策略，点「稳健性验证」。可同时对比买入持有、
+固定参数、双倍成本下的固定参数和滚动选参。命令行也可批量运行，每个标的输出一行 JSON。
+
+```bash
+python -m qsys.cli validate-timing 510050.SH 510300.SH 510500.SH 512100.SH --strategy signal_score --start 20170101 --end 20260703
+```
+
+- 默认用 504 个交易日选参，随后测试 126 日，逐段滚动。最后 252 日留作独立复核，
+  至少需要 882 根日线。可通过 `--train-days`、`--test-days` 和 `--holdout-days` 调整。
+- 选参按训练期扣费后累计收益减最大回撤打分。双均线、综合信号分会对单个参数上下扰动
+  10%（整数周期最少变动 1 天）。热力图还展示两项同时变化的结果，这些组合不参与筛选。
+- 综合信号分会逐条去掉七条可回放规则，比较同一段样本外的收益与回撤变化。
+  规则可能互相影响，不能直接相加。另支持 MACD、KDJ、BBI、BBI 主图和布林。
+- 先确定规则与成本，再点「查看留出期结果」或加 `--evaluate-holdout`。普通回测会显示所选
+  区间的全部结果。若根据留出期表现继续调整，应等新的未观察数据再验证。
+- 使用本地日线，优先行情目录，其次指数目录。信号次日开盘执行，默认单边成本 15 bp、
+  滑点 10 bp。零成交时顺延，未模拟涨跌停排队、冲击成本和实际流动性。无复权因子的
+  ETF 可能漏计分红。指数仅作研究对照。交易次数少时需特别留意单笔交易对结论的影响。
+
+因子分层回测更新为 `daily_sleeves_v2`，交易成本和多日持有期的处理已变化，请重跑旧结果后再比较。
+财报和股本缓存会按新版本自动重建，首次使用可能较慢。已被数据源或旧缓存覆盖的公告版本无法恢复。
+
 ## 开发与测试
 
 pytest 测试套件位于 `tests/`（契约见 ARCHITECTURE.md 第35节），只测稳定模块，
@@ -96,7 +120,7 @@ pytest 测试套件位于 `tests/`（契约见 ARCHITECTURE.md 第35节），只
 
 ```bash
 cd <项目根>
-python -m pip install pytest
+python -m pip install pytest httpx
 python -m pytest -q
 python -m pytest tests/test_indicators.py -q
 ```
@@ -110,10 +134,12 @@ python -m pytest tests/test_indicators.py -q
 | `tests/test_universe.py` | `qsys/universe.py` | tradeable_mask 三开关（exclude_st / min_list_days / require_volume）独立与组合逻辑、晚上市/停牌构造、risk_codes ST识别 |
 | `tests/test_factor_registry.py` | `qsys/factor.py` | load_all_factors 注册数量≥34、meta 结构与排序、同名覆盖、compute_factor 返回类型校验（非 DataFrame 抛 TypeError）、防未来函数冒烟（截断末日重算） |
 | `tests/test_data.py` | `qsys/data.py` | 真实文件 `data/kline/000001.SZ.parquet` 只读：qfq 最后一日==原始价、qfq/hfq 复权不变式、limit 截取、缺失代码返回 None（文件缺失自动 skip） |
+| `tests/test_timing_validation.py` | 择时验证 | 留出隔离、滚动选参、热力图、成交顺延、信号归因、CLI 和 API |
+| `tests/test_backtest_boundaries.py` | 因子回测 | 截止日、分层持有期、复牌估值、多空成本 |
+| `tests/test_fundamental_pit.py` | 基本面与股本 | 报表版本、晚披露、同比、股本及缓存 |
 
-约定：新增测试沿用 conftest 的合成 panel / monkeypatch 方式，禁止读写真实
-`data/` 缓存（`test_data.py` 的只读真实文件用例除外）；本轮正被编辑的
-`qsys/backtest.py`、`qsys/portfolio.py`、`qsys/timing.py` 暂不纳入测试。
+新增测试沿用 conftest 的合成 panel 和 monkeypatch 方式，禁止读写真实
+`data/` 缓存（`test_data.py` 的只读真实文件用例除外）。
 
 ## 目录结构
 

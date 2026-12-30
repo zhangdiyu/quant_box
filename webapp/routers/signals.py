@@ -6,6 +6,7 @@
 - GET  /api/wshf/{code}?lookback=500   王绍涵形态阶段报告（契约§46）
 - GET  /api/timing/strategies
 - POST /api/timing/backtest   body = run_timing_backtest 的函数参数
+- POST /api/timing/validate   时序验证（默认不评估留出期）
 
 出口统一 clean_json；参数/数据错误 ValueError→400，其他异常→500，均 {"error":...}。
 """
@@ -22,6 +23,7 @@ from fastapi.responses import JSONResponse
 
 from qsys import signals as qsignals
 from qsys import timing as qtiming
+from qsys.timing_validation import validate_timing
 from qsys import wshf as qwshf
 from qsys import bbi_main as qbbi
 from webapp.jsonutil import clean_json
@@ -67,6 +69,17 @@ def api_bbi_main(code: str, lookback: int = 500):
 def api_timing_strategies():
     try:
         return clean_json(qtiming.list_strategies())
+    except Exception as e:
+        return _err(e)
+
+
+@router.post("/api/timing/validate")
+def api_timing_validate(body: dict):
+    """同步路由由 FastAPI 线程池执行，避免阻塞行情请求。"""
+    try:
+        return clean_json(validate_timing(**body))
+    except (ValueError, TypeError, KeyError, OverflowError) as e:
+        return _err(e, 400)
     except Exception as e:
         return _err(e)
 

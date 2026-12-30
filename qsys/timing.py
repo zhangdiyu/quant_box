@@ -100,18 +100,18 @@ def _sig_signal_score(df, params, code):
     return _to_signal(score >= buy_th, score <= sell_th)
 
 
-def _load_factor_column(factor_name, code):
+def _load_factor_column(factor_name, code, end):
     """取该股因子列。panel 可能正在重建（~9000只），读失败等60秒重试一次。"""
     from qsys import factor as qfactor
 
     qfactor.load_all_factors()
 
     def _once():
-        panel = data.get_panel("stock")
+        panel = data.PanelThrough(data.get_panel("stock"), end)
         fdf = qfactor.compute_factor(factor_name, panel)
         if code not in fdf.columns:
             raise ValueError(f"因子 {factor_name} 中无标的 {code} 的数据")
-        return fdf[code]
+        return fdf[code].reindex(panel.dates)
 
     try:
         return _once()
@@ -130,7 +130,7 @@ def _sig_factor(df, params, code):
     factor_name = str(params.get("factor_name") or "mom_20")
     buy_pct = float(params.get("buy_pct", 0.8))
     sell_pct = float(params.get("sell_pct", 0.2))
-    col = _load_factor_column(factor_name, code)
+    col = _load_factor_column(factor_name, code, df.index[-1])
     # 该股因子值相对自身近250日的 rolling 分位
     pct = col.rolling(FACTOR_RANK_WINDOW, min_periods=FACTOR_RANK_WINDOW).rank(pct=True)
     pct = pct.reindex(df.index)
@@ -237,44 +237,58 @@ def run_timing_backtest(code, strategy="macd", params=None, start=None, end=None
     merged = {p["key"]: p["default"] for p in sdef["params_schema"]}
     merged.update({k: v for k, v in (params or {}).items() if v is not None and v != ""})
 
-    df = data.load_kline(code, adjust="qfq")
+    df = data.load_kline(code, adjust="qfq", asof=end)
     if df is None or len(df) == 0:
         raise ValueError(f"标的 {code} 无K线数据")
     df = df.dropna(subset=["open", "close"])
     if len(df) < 30:
         raise ValueError(f"标的 {code} 有效K线不足30根")
 
-    # 信号在全历史上计算（保证指标 warm-up），再截取回测窗口
+    # 保留 start 前的指标预热，但信号计算不读取 end 后的行情。
     sig_full = sdef["func"](df, merged, code)
 
     idx = df.index
     mask = pd.Series(True, index=idx)
     if start:
         mask &= idx >= pd.to_datetime(str(start))
-    if end:
-        mask &= idx <= pd.to_datetime(str(end))
     w = df[mask.to_numpy()]
     if len(w) < 5:
         raise ValueError("回测区间内有效交易日不足5天")
     sig = sig_full.reindex(w.index).fillna(0.0).to_numpy(dtype=float)
 
+    side_cost = _side_cost(cost_bps, slippage_bps)
+    daily_ret, pos_flag, trades = _execute(w, sig, side_cost)
+    return _result(w, code, strategy, sdef, merged, daily_ret, pos_flag, trades)
+
+
+def _side_cost(cost_bps, slippage_bps):
+    values = np.asarray([float(cost_bps), float(slippage_bps)])
+    if not np.isfinite(values).all() or (values < 0).any() or values.sum() >= 10000:
+        raise ValueError("成本与滑点必须非负，单边合计小于10000基点")
+    return float(values.sum()) / 1e4
+
+
+def _execute(w, sig, side_cost, *, pending=0):
+    """收盘信号次日开盘成交。pending 是回放开始前最后一日收盘的指令。"""
     dates = w.index
     open_px = w["open"].to_numpy(dtype=float)
     close_px = w["close"].to_numpy(dtype=float)
+    can_fill = np.isfinite(open_px) & (open_px > 0)
+    if "volume" in w:
+        volume = w["volume"].to_numpy(dtype=float)
+        can_fill &= np.isfinite(volume) & (volume > 0)
     n = len(w)
-    side_cost = (float(cost_bps) + float(slippage_bps)) / 1e4  # 每边成本+滑点
 
     daily_ret = np.zeros(n)
     pos_flag = np.zeros(n)
     trades = []
     pos = 0
-    pending = 0          # 前一日收盘确认、今日开盘执行的信号
     entry_fill = None    # 含买入成本的成交价
     entry_i = None
 
     for i in range(n):
         # 1) 开盘执行昨日信号
-        if pending == 1 and pos == 0 and np.isfinite(open_px[i]) and open_px[i] > 0:
+        if pending == 1 and pos == 0 and can_fill[i]:
             entry_fill = open_px[i] * (1.0 + side_cost)
             entry_i = i
             pos = 1
@@ -285,7 +299,7 @@ def run_timing_backtest(code, strategy="macd", params=None, start=None, end=None
                 "exit_date": None, "exit_price": None,
                 "ret": None, "hold_days": None,
             })
-        elif pending == -1 and pos == 1 and np.isfinite(open_px[i]) and open_px[i] > 0:
+        elif pending == -1 and pos == 1 and can_fill[i]:
             exit_fill = open_px[i] * (1.0 - side_cost)
             daily_ret[i] = exit_fill / close_px[i - 1] - 1.0
             t = trades[-1]
@@ -301,11 +315,13 @@ def run_timing_backtest(code, strategy="macd", params=None, start=None, end=None
 
         pos_flag[i] = pos
         # 2) 收盘确认今日信号，次日开盘执行
-        pending = 0
-        if sig[i] > 0 and pos == 0:
-            pending = 1
-        elif sig[i] < 0 and pos == 1:
-            pending = -1
+        # 无成交则指令顺延，期间相反信号可以取消未成交的指令。
+        if can_fill[i]:
+            pending = 0
+        if sig[i] > 0:
+            pending = 1 if not pos else 0
+        elif sig[i] < 0:
+            pending = -1 if pos else 0
 
     # 未平仓：按最新收盘估浮盈（不计卖出成本），exit 置 null
     if pos == 1 and trades:
@@ -313,6 +329,14 @@ def run_timing_backtest(code, strategy="macd", params=None, start=None, end=None
         t["ret"] = round(float(close_px[-1] / entry_fill - 1.0), 6)
         t["hold_days"] = int(n - 1 - entry_i)
 
+    return daily_ret, pos_flag, trades
+
+
+def _result(w, code, strategy, sdef, merged, daily_ret, pos_flag, trades):
+    dates = w.index
+    close_px = w["close"].to_numpy(dtype=float)
+    n = len(w)
+    pos = pos_flag[-1]
     equity = np.cumprod(1.0 + daily_ret)
     base = close_px[0] if np.isfinite(close_px[0]) and close_px[0] > 0 else 1.0
     buyhold = close_px / base
